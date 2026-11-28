@@ -113,6 +113,11 @@ clip) or to a broader vocabulary sample, and one run of one speaker's
 vocabulary is not strong evidence either way — but it is evidence, and it
 points the opposite direction from what the question was framed to expect.
 
+(Qualified by experiment 7: this model can be told more than the target
+language. A glossary in a `system_instruction` changes how a term is
+rendered, which is what `--context` is. Whether it changes what is *heard* is
+unmeasured, so it is still not an equivalent of phrase hints.)
+
 ## Question 3: does the translation actually happen?
 
 Yes, clearly, on both signals:

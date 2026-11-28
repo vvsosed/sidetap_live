@@ -822,3 +822,94 @@ def test_headless_reports_a_duck_that_cannot_move(caplog):
         _run_headless(session)
 
     assert any("DUCK FAILING" in r.message for r in caplog.records)
+
+
+def _setup_with_a_recorded_factory(session_args, fake_ports, monkeypatch) -> dict:
+    """Run setup() down its real-factory branch and return what it was built with."""
+    import sidetap_live.run as run_module
+
+    built = {}
+
+    def build_factory(client, **kwargs):
+        built.update(kwargs)
+        return FakeSessionFactory()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "not-a-real-key")
+    monkeypatch.setattr("google.genai.Client", lambda **kwargs: object())
+    monkeypatch.setattr(run_module, "build_factory", build_factory)
+    build_session(session_args, fake_ports, sessions=None).setup()
+    return built
+
+
+def test_the_context_reaches_the_factory_that_opens_every_session(
+    session_args, fake_ports, monkeypatch
+):
+    session_args.context = "People: Ingrid."
+    built = _setup_with_a_recorded_factory(session_args, fake_ports, monkeypatch)
+    assert built["instruction"] == "People: Ingrid."
+
+
+def test_a_call_without_context_builds_a_factory_without_one(
+    session_args, fake_ports, monkeypatch
+):
+    built = _setup_with_a_recorded_factory(session_args, fake_ports, monkeypatch)
+    assert built["instruction"] is None
+
+
+def test_the_context_is_written_into_the_transcript_header(session_args, fake_ports):
+    import json
+
+    session_args.context = "People: Ingrid."
+    session = build_session(session_args, fake_ports)
+    session.setup()
+
+    first = json.loads(session.transcript.jsonl_path.read_text().splitlines()[0])
+    assert first["meta"]["context"] == "People: Ingrid."
+
+
+def test_a_call_with_context_says_so_in_the_log(session_args, fake_ports, caplog):
+    """The log sits beside the transcript and is what a bad call is diagnosed from."""
+    session_args.context = "People: Ingrid."
+    with caplog.at_level(logging.INFO, logger="sidetap_live.run"):
+        build_session(session_args, fake_ports).setup()
+
+    assert any(
+        "translation context" in r.getMessage() and "15 characters" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def _what_a_dead_direction_logs(session_args, fake_ports, caplog) -> str:
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    session.setup()
+    try:
+        with caplog.at_level(logging.ERROR, logger="sidetap_live.run"):
+            session._on_direction_fatal(
+                Direction.IN, RuntimeError("1007 Request contains an invalid argument")
+            )
+    finally:
+        session.shutdown()
+    return " ".join(record.getMessage() for record in caplog.records)
+
+
+def test_a_dead_direction_with_a_context_names_the_context_as_a_suspect(
+    session_args, fake_ports, caplog
+):
+    """The language code was the only user-supplied value in the setup message.
+
+    The instruction is now a second, and a bare `1007 invalid argument` names
+    neither. Sending the user to a language flag that is fine is the mistake
+    this hint has already made once.
+    """
+    session_args.context = "People: Ingrid."
+    said = _what_a_dead_direction_logs(session_args, fake_ports, caplog)
+    assert "--context" in said
+    assert "--my-lang" in said, "the language is still a suspect"
+
+
+def test_a_dead_direction_without_a_context_does_not_blame_one(
+    session_args, fake_ports, caplog
+):
+    said = _what_a_dead_direction_logs(session_args, fake_ports, caplog)
+    assert "--context" not in said
+    assert "--my-lang" in said

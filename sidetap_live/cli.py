@@ -62,15 +62,26 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument(
         "--my-lang", metavar="BCP47", help="open a live session for this language too"
     )
+    # The other user-supplied thing in the setup message. On `run` a file the
+    # server refuses is found out only after the call has been rerouted.
+    doctor.add_argument(
+        "--context",
+        type=context_file,
+        default=None,
+        metavar="FILE",
+        help="open the live session with this --context file, to find out "
+        "before a call whether the server accepts it",
+    )
     doctor.add_argument("-v", "--verbose", action="store_true")
 
     run = sub.add_parser(
         "run",
         help="start interpreting",
         epilog="Note: there is no --phrase flag. sidetap boosts recognition "
-        "of names and jargon through Speech-to-Text phrase hints; this "
-        "single speech-to-speech model exposes no equivalent, so names are "
-        "at the model's mercy.",
+        "of names and jargon through Speech-to-Text phrase hints, and this "
+        "single speech-to-speech model exposes no equivalent. --context is "
+        "the nearest thing: it is measured to change how a term is "
+        "rendered, not whether a name is heard.",
     )
 
     sources = run.add_argument_group("audio sources")
@@ -94,6 +105,18 @@ def build_parser() -> argparse.ArgumentParser:
     langs.add_argument(
         "--my-lang", required=True, metavar="BCP47",
         help="what you speak, e.g. en-US",
+    )
+    langs.add_argument(
+        "--context",
+        type=context_file,
+        default=None,
+        metavar="FILE",
+        help="a text file telling the model what the call is about: who is "
+        "on it, the jargon, which terms to keep untranslated, how formal to "
+        "be. Sent to BOTH directions as the system instruction, so write "
+        "what is true of both. A glossary was measured to be obeyed for "
+        "most terms, not all (docs/experiments/07-chunk-size.md); whether "
+        "naming a word helps the model HEAR it has not been measured.",
     )
 
     out = run.add_argument_group("output")
@@ -280,6 +303,32 @@ def target_latency(value: str) -> float:
     return seconds
 
 
+def context_file(value: str) -> str:
+    """The TEXT of the file --context names, not its path.
+
+    Read here, as an argparse type, so a mistyped path is a usage error on
+    the spot: before logging is configured, before the graph is touched and
+    before a session is billed. Starting the call without the glossary the
+    user asked for would look exactly like the glossary not working.
+
+    `utf-8-sig`, because an editor that saves "UTF-8 with BOM" would
+    otherwise put U+FEFF at the head of every setup message: strip() does
+    not count it as whitespace. A NUL is refused as not-text because that is
+    what ASCII saved as UTF-16 looks like, and it decodes without an error.
+    """
+    try:
+        text = Path(value).read_text(encoding="utf-8-sig").strip()
+    except UnicodeDecodeError:
+        raise argparse.ArgumentTypeError(f"{value} is not UTF-8 text") from None
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"cannot read {value}: {exc.strerror}") from None
+    if "\x00" in text:
+        raise argparse.ArgumentTypeError(f"{value} is not UTF-8 text")
+    if not text:
+        raise argparse.ArgumentTypeError(f"{value} is empty")
+    return text
+
+
 def duck_level(value: str) -> float:
     """0.0 replaces the original entirely; 0.2 is interpreter-booth mode.
 
@@ -374,12 +423,27 @@ def _doctor(args, graph: GraphSource, launcher, linker, clock) -> int:
                 lang for lang in (args.their_lang, args.my_lang) if lang
             )
         ) or ("en",)
-        checks.append(
-            check_live_session(
-                build_factory(genai.Client(api_key=os.environ["GEMINI_API_KEY"])),
-                languages=languages,
+        # A refused session logs its death with a traceback, which a call
+        # needs and a report does not: the check's own line carries the
+        # server's words, and forty lines of websockets internals above it
+        # bury them. -v keeps the traceback.
+        session_log = logging.getLogger("sidetap_live.live")
+        previous = session_log.level
+        if not args.verbose:
+            session_log.setLevel(logging.CRITICAL)
+        try:
+            checks.append(
+                check_live_session(
+                    build_factory(
+                        genai.Client(api_key=os.environ["GEMINI_API_KEY"]),
+                        instruction=args.context,
+                    ),
+                    languages=languages,
+                    with_context=args.context is not None,
+                )
             )
-        )
+        finally:
+            session_log.setLevel(previous)
 
     print(render_report(checks))
     return 0 if all(c.ok for c in checks) else 1

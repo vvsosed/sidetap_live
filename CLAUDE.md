@@ -26,7 +26,7 @@ interpreter, which is answerable without a baseline.
 
 `sidetap_live/` is the application; see **Architecture** below.
 
-`tests/` holds **457 tests that run with no audio hardware, no network and no
+`tests/` holds **496 tests that run with no audio hardware, no network and no
 credentials** — every subprocess, socket and clock sits behind a `Protocol` in
 `ports.py`, with a real implementation in `adapters.py` and a fake in
 `tests/conftest.py`. Verify that property still holds with:
@@ -43,14 +43,17 @@ mattered. CI runs `uvx ruff check .` alongside it; the ruleset in
 `pyproject.toml` is deliberately narrow and says why, because a linter that
 flags the design is a linter that gets switched off.
 
-`docs/experiments/` records the seven measurements the design rests on, in six
-files: the `1007` region-subtag post-mortem is an addendum at the end of
+`docs/experiments/` records the eight measurements the design rests on, in
+seven files: the `1007` region-subtag post-mortem is an addendum at the end of
 `01-connect.md` rather than a file of its own, because it was found by a real
 call failing rather than by an experiment. **Experiment 6 corrects experiments
 2 and 4** — both were calibrated on sessions with nothing to translate, and
-neither described a live call. **Prefer a number from there
+neither described a live call. **Experiment 7 corrects experiment 5's
+premise** that nothing but the target language can be told to this model: a
+`system_instruction` glossary is obeyed, which is what `--context` is.
+**Prefer a number from there
 over a claim from memory — and prefer one taken from a real call over one
-taken from a fed clip.** Five of the seven contradicted either Google's
+taken from a fed clip.** Six of the eight contradicted either Google's
 documentation, the original design, or an earlier experiment, and three of
 those produced code that passed every offline test and failed only on a live
 call.
@@ -83,11 +86,12 @@ pw-cli --version                   # needs >= 0.3.60
 pw-dump | head                     # graph as JSON
 wpctl status                       # sinks/sources, incl. this program's nodes
 
-uv run pytest -q                                    # 457 tests, no audio/network/creds
+uv run pytest -q                                    # 496 tests, no audio/network/creds
 uvx ruff check .                                    # lint; CI runs this too
 uv run sidetap-live devices                         # run this MID-CALL, not before
 uv run sidetap-live doctor                          # environment checks
 uv run sidetap-live doctor --their-lang ru-RU --my-lang en-US   # probe BOTH languages
+uv run sidetap-live doctor --my-lang ru-RU --context FILE       # and the --context file
 uv run sidetap-live doctor --install                # write the virtual-mic config (once)
 uv run sidetap-live doctor --repair                 # replay the journal after a crash
 uv run sidetap-live run --app zoom --their-lang ru-RU --my-lang en-US
@@ -217,6 +221,13 @@ preference and these are not.
   `pw-record` and `pw-cat` already do it, and adding it here gets it wrong at
   the boundary where the two rates meet. This is why the audio path carries no
   numpy.
+  **The 100 ms block is not a quality setting.** It is the figure Google's
+  live-translate guide gives, and bigger was measured rather than assumed:
+  500 ms and 2 s chunks left the translation as similar to a 100 ms run
+  (0.87 and 0.85 by word) as two 100 ms runs are to each other (0.86), with the
+  same 2.5-word fragments, and delivered it 0.6 s and 2.0 s later
+  (`docs/experiments/07-chunk-size.md`). A bigger chunk hands the model the
+  same audio, later.
 - **Identify PipeWire nodes by `object.serial` — except `wpctl`, which resolves
   against `object.id`.** `Router.duck_id` and `Router.duck_serial` are two
   separate fields for exactly this reason. Conflate them and the duck silently
@@ -224,7 +235,7 @@ preference and these are not.
   with nothing on screen explaining why.
 - **Third-party imports are lazy**, inside the function bodies that need them —
   `google.genai` in `live.py`, `cli.py` and `run.py`; `webrtcvad` in
-  `activity.py`. This is what lets 457 tests import the package with no
+  `activity.py`. This is what lets 496 tests import the package with no
   credentials configured at all.
 - **Every state transition happens on the pump thread; the receive thread only
   records.** `Closed` sets a flag, a handle is stored — and the pump acts on
@@ -501,6 +512,13 @@ let either program's `doctor --repair` tear down the other's live duck.
   exists to protect. Not done, deliberately; the probation window covers both
   channels and this would still need it for a refusal that lands after the
   handshake.
+  **`doctor`'s live check is the one caller that waits**, by reading the
+  session instead of changing `open()`: it feeds silence until an `AudioOut`
+  arrives or a `Closed` does, for at most `PROBE_WAIT_S`. It used to open and
+  close at once, so it passed with an invalid key — measured, 0.39 s, while
+  the log said `1007 ... API key not valid`. Audio is the proof and a
+  resumption handle is not: a healthy session streams whether or not it is
+  translating.
 - **The languages are crossed, and error messages keep getting it wrong.**
   IN translates INTO `--my-lang` and OUT into `--their-lang`
   (`setup()`'s `lang_targets`). `_on_direction_fatal`'s hint had it the other
@@ -521,6 +539,31 @@ let either program's `doctor --repair` tear down the other's live duck.
   Only the account holder can clear it; nothing in this program can. It
   presents as `DEAD AIR` on whichever direction is being used, which is why
   the reason has to reach the screen.
+- **`--context` is one instruction for both directions, re-sent on every
+  open — and a glossary line in it is a request, not a substitution.**
+  `build_factory` closes over it because the server takes a system
+  instruction only in the setup message, and a rotation's replacement is
+  opened with **no handle** (`_open_pending`): a fresh session that knows
+  only what its own setup says. A reconnect (`_reopen`) does pass a handle,
+  and whether the handle carries the instruction is **unproven**
+  (`docs/experiments/07-chunk-size.md`): reopened with the instruction the
+  counted term held at 2 of 2 mentions and without it at 0 of 2, but the run
+  without also heard that term differently and used another glossary
+  rendering. So it is sent regardless. It is measured to change how a term
+  is *rendered*; whether it changes what is *heard* is not, and that is the
+  failure the flag was built for. OUT — echo on, where silence means the
+  remote party hears nothing — spoke for 45.3 s with an instruction against
+  46.6 s without, so one does not silence it; but it took one glossary term
+  of two where IN took every one, on one run. **All of that is a fed clip:
+  neither direction has run with one on a real call.** How long an
+  instruction the server accepts is unmeasured, and a refused one kills both
+  directions after the call is rerouted, so `doctor --context FILE` opens its
+  probe with the file, and `_on_direction_fatal` names `--context` as a
+  suspect beside the language whenever one was given. The same experiment
+  showed the **input transcript is not a faithful record of what the
+  translation heard**: one
+  session transcribed "using guanidinium" and still said "гуанилмочевины".
+  Believe a mishearing only when the transcript and the translation agree.
 - **Output billing does not stop during pauses, and a suppressed direction
   is still a direction you pay for.** The model streams output continuously
   while a session is open, so a call with ordinary conversational gaps bills
