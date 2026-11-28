@@ -78,16 +78,24 @@ uv run sidetap-live doctor --their-lang ru-RU --my-lang en-US
 ```
 
 Every check should pass, or at worst `WARN` on `speech activity`. Name both
-languages: the `live session` check opens and closes one real session per
-language named, and `en` alone is what it falls back to.
+languages: the `live session` check opens one real session per language
+named, and `en` alone is what it falls back to. If you are going to use
+`--context`, give `doctor` the same file:
 
-**That check is weaker than it looks, and an `OK` is not proof the key
-works.** `sessions.open()` returns before the socket has connected, so a
-refusal from the server — revoked key, exhausted spending cap, a language the
-model will not take — arrives afterwards as a close event that `doctor` is no
-longer listening for. It fails here only on a local error. The rest of the
-checks are exact: the tools, the version, the virtual mic, the key being set
-at all.
+```bash
+uv run sidetap-live doctor --their-lang ru-RU --my-lang en-US --context standup.txt
+```
+
+**That check waits for the session to answer.** It feeds each session
+silence until audio comes back, up to ten seconds, which costs a few billed
+seconds per language. `sessions.open()` returns before the socket has
+connected, so a refusal from the server arrives afterwards as a close event;
+`doctor` used to close the session without listening for it and passed with
+an invalid key. Run against the real API, it now fails an invalid key and a
+language the model will not take, each with the server's own words, and
+passes two languages with a context file in about seven seconds. A spending
+cap and a context file the server refuses have not been staged. An `OK` says
+the setup was accepted, not that the translation is any good.
 
 ## Start your call first, then run `sidetap-live devices`
 
@@ -135,6 +143,7 @@ uv run sidetap-live run \
 |---|---|
 | `--app` | substring of the name/binary shown by `devices` |
 | `--their-lang` / `--my-lang` | BCP-47 codes (`ru-RU`, `en-US`, `uk-UA`, …) |
+| `--context` | a text file telling the model what the call is about — see [Telling the model about the call](#telling-the-model-about-the-call). Off by default |
 | `--mic` | an exact `node.name`, or a case-insensitive substring of its name or description; defaults to your default source |
 | `--duck-level` | how loud their original stays under the translation. `0.0` (default) replaces it; `0.2` is interpreter-booth mode |
 | `--no-echo-out` | when you already speak their language, send nothing rather than synthesised audio |
@@ -231,6 +240,67 @@ the translation. Neither has fired on a real call. And when a direction
 cannot keep a session at all, the server's own words — which name the cause
 and sometimes carry the URL that clears it — are printed in red in that
 direction's pane, because under the TUI the log is a file nobody is watching.
+
+### Telling the model about the call
+
+`--context FILE` sends a text file to the model as its system instruction: who
+is on the call, the jargon, which terms to leave untranslated, how formal to
+be. For example:
+
+```text
+Context: the daily standup of a software team.
+People on the call: Ingrid, Lena, Mateo.
+Keep these in English, do not translate them: MR, release candidate, KPI, Docker.
+```
+
+**One file, both directions**, so write what is true of the call rather than
+of one side of it. A line like "address the listener as «ты»" also reaches the
+session translating into the other language, and Google's guide warns that an
+instruction which conflicts with the target language "may be ignored or
+degrade translation output".
+
+What was measured, on a fed clip (`docs/experiments/07-chunk-size.md`):
+
+- **A glossary is obeyed, mostly.** Translating into Russian, three terms
+  came out as asked in both of two runs; six runs without an instruction
+  produced one of those renderings once between them. The session still
+  interpreted, and no later than without it.
+- **The OUT direction keeps working with one.** Translating into English with
+  echo on, the session spoke for as long as one without an instruction, and
+  said the same thing apart from the glossary. It took one glossary term of
+  two, in one run — so treat a glossary line as a request the model usually
+  honours, not a substitution.
+- **It is sent on every session open.** Sessions rotate every nine minutes
+  and each replacement is a brand-new session, which knows only what it is
+  told when it opens. A session reopened after a dropped connection is given
+  it again too, and kept the glossary (2 of 2 mentions); whether it would
+  have remembered it otherwise came out unproven.
+
+What was not:
+
+- **Whether it helps the model *hear* a name.** The glossary changed how a
+  correctly heard term was rendered. A name the model mishears is a different
+  failure, and only a real call can show whether naming it helps.
+- **A real call.** Everything above is a clip fed to the model. Your real
+  microphone is never linked to the messenger, so on the first call with
+  `--context` ask the other party whether they can hear you.
+- **Register.** The clip gave an instruction to use «ты» nothing to change.
+- **A remote party speaking your language.** Without `--context` that
+  produces silence and you hear them raw. No session with an instruction was
+  fed such audio.
+
+The text is written into the transcript's `.jsonl` header, so two calls can be
+compared knowing what each was told.
+
+**Test a new or changed file with `doctor --context FILE` before a call.** How
+long a file the server accepts has not been measured, and on a call a refused
+one is found out only after the audio has been rerouted: both directions die,
+and the other party hears nothing.
+
+**Bigger audio chunks are not a quality setting**, and there is no flag for
+them. The same experiment sent 500 ms and 2 s chunks instead of 100 ms: the
+translation changed no more than it does between two identical runs, and
+arrived 0.6 s and 2.0 s later.
 
 ### Hotkeys
 
@@ -337,10 +407,13 @@ Real, current limitations — not aspirational TODOs.
   listening to survive a rotation, but the rotated audio carried audible
   defects that the unrotated run did not — roughly triple the mid-speech
   dropout rate, with a cluster of discontinuities local to the seam.
-- **No `--phrase` equivalent.** sidetap boosts recognition of names and jargon
-  through Speech-to-Text phrase hints; this model exposes nothing comparable.
-  Eight technical terms were measured to survive intact and consistently, but
-  **personal names are untested** and entirely at the model's mercy.
+- **No `--phrase` equivalent — `--context` is the nearest thing, and it is not
+  the same thing.** sidetap boosts *recognition* of names and jargon through
+  Speech-to-Text phrase hints. `--context` was measured to change how a term
+  the model already heard correctly is *rendered*
+  (`docs/experiments/07-chunk-size.md`); whether naming a word helps the model
+  hear it is unmeasured, and **personal names are still untested**. Eight
+  technical terms were measured to survive intact with no context at all.
 - **The source language cannot be specified.** Detection was measured clean on
   Slavic-accented English, but using a YouTube speaker rather than the author's
   own voice — so the mechanism is confirmed and the specific case is not.
@@ -354,17 +427,18 @@ Real, current limitations — not aspirational TODOs.
   ru↔en Teams calls, and three of this program's worst bugs passed every
   offline test and showed up only on one. What those calls did not cover is
   `docs/manual-smoke.md`, worked through as a checklist: fifteen items, every
-  one of them something the 457 automated tests structurally cannot reach, and
+  one of them something the 496 automated tests structurally cannot reach, and
   a list at its end of changes no run has exercised yet.
 
 ## More detail
 
-- `docs/experiments/` — the seven measurements the design rests on, in six
-  files (the seventh is an addendum to `01-connect.md`, because a real call
-  found it rather than an experiment). Five of them contradicted either
-  Google's documentation, the original design, or an earlier experiment:
-  experiment 6 corrects 2 and 4, both of which were calibrated on sessions
-  with nothing to translate. Prefer a number taken from a real call over one
+- `docs/experiments/` — the eight measurements the design rests on, in seven
+  files (one is an addendum to `01-connect.md`, because a real call found it
+  rather than an experiment). Six of them contradicted either Google's
+  documentation, the original design, or an earlier experiment: experiment 6
+  corrects 2 and 4, both of which were calibrated on sessions with nothing to
+  translate, and experiment 7 corrects 5's premise that this model can be
+  told nothing but the target language. Prefer a number taken from a real call over one
   taken from a fed clip.
 - `docs/manual-smoke.md` — what only a human with a real call can check.
 - `docs/superpowers/specs/` — the design, and what each decision rejected.

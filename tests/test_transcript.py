@@ -2,6 +2,8 @@ import json
 import os
 import re
 
+import pytest
+
 from sidetap_live.transcript import ENGINE, EventTranscript
 from sidetap_live.types import Direction, TranscriptEvent
 
@@ -284,3 +286,55 @@ def test_the_split_files_do_not_mark_every_heading_as_a_translation(tmp_path):
     assert "\u2192" not in transcript.translated_path.read_text(encoding="utf-8")
     # The interleaved file still needs it: there, the two streams sit together.
     assert "\u2192" in transcript.md_path.read_text(encoding="utf-8")
+
+
+def test_the_header_records_the_context_the_call_was_translated_under(tmp_path):
+    """Two transcripts are only comparable if you know what each was told.
+
+    Whether --context helps is judged by reading transcripts side by side, a
+    day or a week apart, and by then nobody remembers which call had it.
+    """
+    transcript = EventTranscript(tmp_path, session="s1", context="People: Ingrid.")
+    transcript.close()
+    first = json.loads(transcript.jsonl_path.read_text().splitlines()[0])
+    assert first["meta"]["context"] == "People: Ingrid."
+
+
+def test_the_header_says_so_when_there_was_no_context(tmp_path):
+    """Present and null, so it cannot be mistaken for a file from before the flag."""
+    transcript = EventTranscript(tmp_path, session="s1")
+    transcript.close()
+    first = json.loads(transcript.jsonl_path.read_text().splitlines()[0])
+    assert first["meta"]["context"] is None
+
+
+# What str.splitlines() treats as a line end and json.dumps does not escape.
+UNESCAPED_LINE_ENDS = ("\u2028", "\u2029", "\u0085")
+
+
+@pytest.mark.parametrize("separator", UNESCAPED_LINE_ENDS)
+def test_a_line_separator_in_the_context_does_not_split_the_header(tmp_path, separator):
+    """One record per line is the whole format, and the context is user text.
+
+    A glossary pasted from a web page can carry U+2028. Written raw, the
+    header became three lines for any reader that splits on lines, which is
+    how these tests and most tools read a .jsonl.
+    """
+    context = f"People: Ingrid.{separator}Terms: NLU."
+    transcript = EventTranscript(tmp_path, session="s1", context=context)
+    transcript.close()
+    lines = transcript.jsonl_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["meta"]["context"] == context
+
+
+@pytest.mark.parametrize("separator", UNESCAPED_LINE_ENDS)
+def test_a_line_separator_in_transcribed_text_does_not_split_its_record(tmp_path, separator):
+    """The model's own text is no more trustworthy on this than the user's."""
+    said = f"first{separator}second"
+    transcript = EventTranscript(tmp_path, session="s1")
+    transcript.write(event(1.0, Direction.IN, "target", said))
+    transcript.close()
+    lines = transcript.jsonl_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[1])["text"] == said

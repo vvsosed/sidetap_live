@@ -12,6 +12,23 @@ from sidetap_live.doctor import (
     render_report,
 )
 from sidetap_live.routing import VIRTMIC_SINK, VIRTMIC_SOURCE
+from sidetap_live.types import AudioOut, Closed, ResumptionHandle
+from tests.conftest import FakeSession
+
+
+class _ScriptedFactory:
+    """A SessionFactory whose sessions play back the events named per language."""
+
+    def __init__(self, **events_by_language):
+        self._events = events_by_language
+        self.opened: list[str] = []
+        self.sessions: list[FakeSession] = []
+
+    def open(self, target_lang, *, echo, handle=None):
+        self.opened.append(target_lang)
+        session = FakeSession(*self._events.get(target_lang, (AudioOut(pcm=b"\x00\x00"),)))
+        self.sessions.append(session)
+        return session
 
 
 def test_a_check_renders_with_a_marker():
@@ -194,7 +211,7 @@ def test_a_working_detector_neither_fails_nor_warns():
     assert (check.ok, check.warn) == (True, False)
 
 
-def test_a_live_session_that_opens_passes():
+def test_a_live_session_that_answers_with_audio_passes():
     """check_live_session takes a SessionFactory, not a bare callable.
 
     Matches ports.SessionFactory (`.open(target_lang, *, echo, handle=None)`)
@@ -202,26 +219,69 @@ def test_a_live_session_that_opens_passes():
     `.open()` method, not itself callable. Task 26 wires this as
     `check_live_session(build_factory(genai.Client(api_key=...)))`.
     """
-    opened = []
-
-    class _Session:
-        def send(self, pcm):
-            ...
-
-        def events(self):
-            return iter(())
-
-        def close(self):
-            ...
-
-    class _Factory:
-        def open(self, target_lang, *, echo, handle=None):
-            opened.append(target_lang)
-            return _Session()
-
-    check = check_live_session(_Factory())
+    factory = _ScriptedFactory()
+    check = check_live_session(factory)
     assert check.ok is True
-    assert opened == ["en"]
+    assert factory.opened == ["en"]
+
+
+def test_a_session_the_server_refuses_fails_with_the_servers_own_words():
+    """The probe used to open a session and close it at once, and pass.
+
+    `open()` returns before it has connected, so a refusal never raises out
+    of it: it arrives later as a Closed. Run against the real API with an
+    invalid key, the old probe reported "opened and closed a live-translate
+    session" in 0.39 s while the log said `1007 ... API key not valid`.
+    """
+    refusal = "1007 None. API key not valid. Please pass a valid API key."
+    check = check_live_session(_ScriptedFactory(en=(Closed(reason=refusal),)))
+    assert check.ok is False
+    assert refusal in check.detail
+
+
+def test_a_session_that_connects_and_then_says_nothing_fails():
+    """A healthy session streams audio whether or not it is translating."""
+    factory = _ScriptedFactory(en=())
+    check = check_live_session(factory, wait_s=0.15)
+    assert check.ok is False
+    assert "no audio" in check.detail
+
+
+def test_a_resumption_handle_alone_does_not_prove_the_session_works():
+    """Bookkeeping can arrive from a session that never produces output."""
+    factory = _ScriptedFactory(en=(ResumptionHandle(handle="h"),))
+    assert check_live_session(factory, wait_s=0.15).ok is False
+
+
+def test_the_probe_feeds_silence_while_it_waits():
+    """The continuous output stream was measured with audio going in."""
+    factory = _ScriptedFactory(en=())
+    check_live_session(factory, wait_s=0.15)
+    sent = bytes(factory.sessions[0].sent)
+    assert sent and not any(sent)
+
+
+def test_the_probe_closes_every_session_it_opens():
+    """Passed or refused: an open session is one that is being billed."""
+    factory = _ScriptedFactory(xx=(Closed(reason="1007 invalid argument"),))
+    check_live_session(factory, languages=("en", "xx"))
+    assert [session.closed for session in factory.sessions] == [True, True]
+
+
+def test_a_refusal_with_a_context_points_at_the_context_file():
+    """The instruction is the other user-supplied thing in the setup message."""
+    factory = _ScriptedFactory(en=(Closed(reason="1007 invalid argument"),))
+    check = check_live_session(factory, with_context=True)
+    assert "--context" in check.detail
+
+
+def test_a_pass_with_a_context_says_the_context_was_sent():
+    check = check_live_session(_ScriptedFactory(), with_context=True)
+    assert check.ok and "--context" in check.detail
+
+
+def test_a_pass_without_a_context_does_not_mention_one():
+    assert "--context" not in check_live_session(_ScriptedFactory()).detail
 
 
 def test_a_live_session_that_raises_fails_with_the_reason():
@@ -251,35 +311,17 @@ def test_the_live_check_probes_the_languages_the_user_named():
     not check the real thing, and the languages are the part most likely to
     be wrong.
     """
-    opened = []
-
-    class _Factory:
-        def open(self, target_lang, *, echo, handle=None):
-            opened.append(target_lang)
-
-            class _S:
-                def close(self_inner):
-                    pass
-
-            return _S()
-
-    check = check_live_session(_Factory(), languages=("ru-RU", "en-US"))
+    factory = _ScriptedFactory()
+    check = check_live_session(factory, languages=("ru-RU", "en-US"))
     assert check.ok
-    assert opened == ["ru-RU", "en-US"]
+    assert factory.opened == ["ru-RU", "en-US"]
 
 
 def test_the_live_check_names_the_language_that_failed():
-    class _Factory:
-        def open(self, target_lang, *, echo, handle=None):
-            if target_lang == "xx":
-                raise RuntimeError("1007 Request contains an invalid argument")
-
-            class _S:
-                def close(self_inner):
-                    pass
-
-            return _S()
-
-    check = check_live_session(_Factory(), languages=("en", "xx"))
+    """As the server really refuses one: a Closed, not an exception."""
+    factory = _ScriptedFactory(
+        xx=(Closed(reason="1007 Request contains an invalid argument"),)
+    )
+    check = check_live_session(factory, languages=("en", "xx"))
     assert not check.ok
-    assert "xx" in check.detail
+    assert "xx: 1007" in check.detail

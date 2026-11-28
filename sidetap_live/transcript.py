@@ -23,6 +23,9 @@ from .types import Direction, TranscriptEvent
 
 log = logging.getLogger(__name__)
 
+# NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR: see EventTranscript._write_line.
+_RAW_LINE_ENDS = (("\u0085", "\\u0085"), ("\u2028", "\\u2028"), ("\u2029", "\\u2029"))
+
 ENGINE = "live"
 LABELS = {Direction.IN: "Them", Direction.OUT: "You"}
 
@@ -196,7 +199,9 @@ def render_translated(session: str, events: list[TranscriptEvent]) -> str:
 
 
 class EventTranscript:
-    def __init__(self, outdir: Path, session: str | None = None):
+    def __init__(
+        self, outdir: Path, session: str | None = None, context: str | None = None
+    ):
         outdir.mkdir(parents=True, exist_ok=True)
         # Sub-second resolution: two runs in one second must not share a file.
         self.session = session or datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -217,12 +222,25 @@ class EventTranscript:
                     "model": MODEL,
                     "session": self.session,
                     "started": datetime.now(UTC).isoformat(),
+                    # The --context text, or null. Always present: whether
+                    # it helps is judged by reading transcripts side by
+                    # side, and a missing key would not tell "no context"
+                    # from "written before the flag existed".
+                    "context": context,
                 }
             }
         )
 
     def _write_line(self, payload: dict) -> None:
-        self._jsonl.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        line = json.dumps(payload, ensure_ascii=False)
+        # json.dumps escapes "\n" and every control character below U+0020,
+        # and leaves these three raw - which str.splitlines() and most tools
+        # still take for a line end, splitting one record into several. They
+        # can only sit inside a string here, so escaping the serialised text
+        # is safe, and json.loads hands back the original.
+        for raw, escaped in _RAW_LINE_ENDS:
+            line = line.replace(raw, escaped)
+        self._jsonl.write(line + "\n")
         # Flushed per line, so a crash keeps everything up to that moment.
         self._jsonl.flush()
 

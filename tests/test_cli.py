@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 
 from sidetap_live.cli import build_parser, describe_graph, main
@@ -59,6 +61,94 @@ def test_doctor_command_returns_nonzero_when_a_check_fails(idle_graph, capsys, m
     )
     assert code == 1
     assert "FAIL" in capsys.readouterr().out
+
+
+def _doctor_with_a_recorded_probe(argv, idle_graph, monkeypatch):
+    """Run `doctor` with the live probe replaced by a recorder.
+
+    Hermetic for the same reasons as the test above, plus a fake key so the
+    probe is reached, and fakes for the two things that would use it.
+    """
+    from sidetap_live.doctor import Check
+
+    seen = {}
+
+    def build_factory(client, *, instruction=None):
+        seen["instruction"] = instruction
+        return "the factory"
+
+    def check_live_session(factory, **kwargs):
+        seen["factory"] = factory
+        seen.update(kwargs)
+        seen["session_errors_logged"] = logging.getLogger(
+            "sidetap_live.live"
+        ).isEnabledFor(logging.ERROR)
+        return Check("live session", True, "answered")
+
+    monkeypatch.setenv("GEMINI_API_KEY", "not-a-real-key")
+    monkeypatch.setattr("sidetap_live.doctor.shutil.which", lambda name: None)
+    monkeypatch.setattr(
+        "sidetap_live.doctor.subprocess.run",
+        lambda *a, **k: type("R", (), {"returncode": 1, "stderr": "no session"})(),
+    )
+    monkeypatch.setattr("google.genai.Client", lambda **kwargs: "the client")
+    monkeypatch.setattr("sidetap_live.live.build_factory", build_factory)
+    monkeypatch.setattr("sidetap_live.doctor.check_live_session", check_live_session)
+    main(
+        argv,
+        graph=FakeGraphSource(idle_graph),
+        launcher=FakeLauncher(),
+        linker=FakeLinker(),
+        clock=FakeClock(),
+    )
+    return seen
+
+
+def test_doctor_probes_with_the_context_file_it_is_given(idle_graph, tmp_path, monkeypatch):
+    """A file the server refuses must be found out before the call, not in it.
+
+    On `run` a refused setup message arrives after the call has been rerouted,
+    and on OUT that is silence for the remote party.
+    """
+    path = tmp_path / "standup.txt"
+    path.write_text("People: Ingrid.\n", encoding="utf-8")
+    seen = _doctor_with_a_recorded_probe(
+        ["doctor", "--context", str(path)], idle_graph, monkeypatch
+    )
+    assert seen["instruction"] == "People: Ingrid."
+    assert seen["factory"] == "the factory"
+    assert seen["with_context"] is True
+
+
+def test_doctor_without_a_context_probes_without_one(idle_graph, monkeypatch):
+    seen = _doctor_with_a_recorded_probe(["doctor"], idle_graph, monkeypatch)
+    assert seen["instruction"] is None
+    assert seen["with_context"] is False
+
+
+def test_doctor_keeps_a_refusals_traceback_off_the_report(idle_graph, monkeypatch):
+    """The report line already carries the server's words.
+
+    A refused session logs its failure with a traceback, as it should on a
+    call. Under doctor that was forty lines of websockets internals printed
+    above the one line that says what is wrong.
+    """
+    seen = _doctor_with_a_recorded_probe(["doctor"], idle_graph, monkeypatch)
+    assert seen["session_errors_logged"] is False
+    assert logging.getLogger("sidetap_live.live").isEnabledFor(logging.ERROR), (
+        "the session logger was left silenced after the probe"
+    )
+
+
+def test_doctor_verbose_shows_the_traceback(idle_graph, monkeypatch):
+    seen = _doctor_with_a_recorded_probe(["doctor", "-v"], idle_graph, monkeypatch)
+    assert seen["session_errors_logged"] is True
+
+
+def test_doctor_refuses_a_context_file_it_cannot_read(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["doctor", "--context", str(tmp_path / "missing.txt")])
+    assert "cannot read" in capsys.readouterr().err
 
 
 def test_run_requires_both_languages():
@@ -384,3 +474,78 @@ def test_the_log_fallback_is_the_path_the_tests_patch(tmp_path, monkeypatch):
 
     assert path == fallback, f"the patched fallback was not used: {path}"
     assert fallback.exists(), "nothing was written to the fallback at all"
+
+
+def test_context_is_off_unless_asked_for():
+    assert parse().context is None
+
+
+def test_context_reads_the_file_it_names(tmp_path):
+    """The flag takes a file, and what the rest of the program sees is its text."""
+    path = tmp_path / "standup.txt"
+    path.write_text("People: Ingrid, Mateo.\nKeep in English: MR, KPI.\n", encoding="utf-8")
+
+    assert parse("--context", str(path)).context == (
+        "People: Ingrid, Mateo.\nKeep in English: MR, KPI."
+    )
+
+
+def test_a_context_file_that_cannot_be_read_is_refused_at_the_command_line(tmp_path, capsys):
+    """Before logging, before the graph, before a session is billed.
+
+    Starting the call without the glossary the user asked for would look
+    exactly like the glossary not working.
+    """
+    with pytest.raises(SystemExit):
+        parse("--context", str(tmp_path / "missing.txt"))
+    assert "cannot read" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("content", ["", " \n\t\n"])
+def test_an_empty_context_file_is_refused(tmp_path, capsys, content):
+    path = tmp_path / "empty.txt"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        parse("--context", str(path))
+    assert "is empty" in capsys.readouterr().err
+
+
+def test_a_context_file_that_is_not_text_is_refused(tmp_path, capsys):
+    path = tmp_path / "glossary.docx"
+    path.write_bytes(b"PK\x03\x04\xff\xfe\x00\x9c")
+
+    with pytest.raises(SystemExit):
+        parse("--context", str(path))
+    assert "not UTF-8 text" in capsys.readouterr().err
+
+
+def test_a_byte_order_mark_is_not_sent_to_the_model(tmp_path):
+    """Editors on Windows save "UTF-8 with BOM", and strip() keeps the mark.
+
+    It would otherwise be the first character of every setup message and of
+    the transcript header.
+    """
+    path = tmp_path / "standup.txt"
+    path.write_bytes(b"\xef\xbb\xbfPeople: Ingrid.\n")
+
+    assert parse("--context", str(path)).context == "People: Ingrid."
+
+
+def test_a_context_file_holding_only_a_byte_order_mark_is_empty(tmp_path, capsys):
+    path = tmp_path / "standup.txt"
+    path.write_bytes(b"\xef\xbb\xbf")
+
+    with pytest.raises(SystemExit):
+        parse("--context", str(path))
+    assert "is empty" in capsys.readouterr().err
+
+
+def test_a_context_file_saved_as_utf_16_is_refused(tmp_path, capsys):
+    """Plain ASCII in UTF-16 decodes as UTF-8 without error, as NUL-laced text."""
+    path = tmp_path / "standup.txt"
+    path.write_bytes("People: Ingrid.".encode("utf-16-le"))
+
+    with pytest.raises(SystemExit):
+        parse("--context", str(path))
+    assert "not UTF-8 text" in capsys.readouterr().err

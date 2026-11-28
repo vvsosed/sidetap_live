@@ -18,8 +18,10 @@ collects:
    transliterated nonsense, or another language means it failed.
 2. How badly are proper nouns / technical terms mangled? This model exposes
    no equivalent of sidetap's `--phrase` hints, so names are entirely at the
-   model's mercy. Answered by inspecting the printed transcript for named
-   entities and how they came out.
+   model's mercy. (Experiment 7 later found a `system_instruction` glossary
+   changes how a term is RENDERED; what is heard is still unmeasured.)
+   Answered by inspecting the printed transcript for named entities and how
+   they came out.
 3. Does the translation actually happen? Confirmed two ways: (a)
    `output_transcription` text arrives and is Russian, (b) actual
    speech-bearing output audio arrives (not just an occasional connection-

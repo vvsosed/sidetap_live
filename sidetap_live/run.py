@@ -147,14 +147,28 @@ class Session:
         self.router.repair()
         self.router.engage(app_pattern=args.app)
 
-        self.transcript = EventTranscript(args.out, session=self._session_name)
+        # The TEXT of --context, already read and validated by the CLI.
+        # getattr, because a caller that builds args by hand has no such
+        # attribute. One instruction for both directions: names and jargon
+        # are true of the call, not of who is speaking.
+        context = getattr(args, "context", None)
+        if context:
+            log.info(
+                "translation context: %d characters, sent to both directions", len(context)
+            )
+
+        self.transcript = EventTranscript(
+            args.out, session=self._session_name, context=context
+        )
         # Shared by both interpreters: one estimate for the whole call.
         self.rates = Rates()
 
         if self._sessions is None:
             from google import genai
 
-            self._sessions = build_factory(genai.Client(api_key=api_key))
+            self._sessions = build_factory(
+                genai.Client(api_key=api_key), instruction=context
+            )
 
         # One detector per track: webrtcvad adapts to the noise floor, and a
         # room microphone and processed call audio have very different ones.
@@ -291,13 +305,21 @@ class Session:
         # cause and carries the URL that clears it. setup() CROSSES the
         # languages - IN translates into --my-lang - and the hint had it the
         # other way round, sending the user to inspect the flag that was fine.
+        # --context is the second user-supplied thing in the setup message and
+        # goes to BOTH directions, so it is named whenever one was given: a
+        # bare `1007 invalid argument` does not say which of the two it means.
+        suspects = "--%s-lang" % ("my" if direction is Direction.IN else "their")
+        if getattr(self._args, "context", None):
+            suspects += (
+                " and the --context file (`doctor --context FILE` tests it; "
+                "both directions dying at once points at the file)"
+            )
         log.error(
             "%s direction is dead: %s. The call continues one-way; Ctrl-C, "
-            "then act on that message - check --%s-lang if it does not name "
-            "a cause.",
+            "then act on that message - check %s if it does not name a cause.",
             direction.value,
             exc,
-            "my" if direction is Direction.IN else "their",
+            suspects,
         )
         if all(event.is_set() for event in self.direction_stop.values()):
             log.error("both directions are dead; stopping")

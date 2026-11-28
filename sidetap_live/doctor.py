@@ -6,14 +6,23 @@ mid-conversation.
 
 from __future__ import annotations
 
+import queue
 import shutil
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from .adapters import MIN_PW_VERSION, installed_pw_version
 from .graph import PwGraph
 from .routing import VIRTMIC_CONFIG, VIRTMIC_CONFIG_PATH, VIRTMIC_SINK, VIRTMIC_SOURCE
+from .types import BLOCK_BYTES, BLOCK_MS, AudioOut, Closed
+
+# How long the live probe waits for a session's first audio. A fresh session
+# emits nothing for about 3 s, so this is that with room for a slow network,
+# and short enough that a session which will never speak is not billed long.
+PROBE_WAIT_S = 10.0
 
 # pw-cli is unused at runtime but check_pipewire_version() needs it; listing
 # it reports a missing pw-cli as such, not as an ancient PipeWire.
@@ -162,12 +171,63 @@ def check_activity(detector=None) -> Check:
     return Check("speech activity", True, "webrtcvad available")
 
 
-def check_live_session(factory, languages: tuple[str, ...] = ("en",)) -> Check:
-    """Open one real session per language and close it.
+def _why_no_audio(session, wait_s: float) -> str | None:
+    """Feed `session` silence until it answers with audio. None means it did.
+
+    Audio is the proof, and nothing less is. The model streams output for as
+    long as a session is healthy, translating or not, so a session that has
+    sent a chunk has had its whole setup message accepted. A resumption
+    handle is bookkeeping and can arrive from one that never speaks.
+
+    Silence goes in while waiting because that is the condition the
+    continuous stream was measured under (docs/experiments/03-session-limits.md).
+    """
+    verdict: queue.Queue = queue.Queue()
+
+    def watch() -> None:
+        for event in session.events():
+            if isinstance(event, AudioOut):
+                verdict.put(None)
+                return
+            if isinstance(event, Closed):
+                verdict.put(event.reason or "closed without a reason")
+                return
+        verdict.put("ended without sending audio")
+
+    threading.Thread(target=watch, daemon=True, name="doctor-probe").start()
+    silence = bytes(BLOCK_BYTES)
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        session.send(silence)
+        try:
+            return verdict.get(timeout=BLOCK_MS / 1000)
+        except queue.Empty:
+            continue
+    return f"connected, but no audio came back within {wait_s:g} s"
+
+
+def check_live_session(
+    factory,
+    languages: tuple[str, ...] = ("en",),
+    *,
+    wait_s: float = PROBE_WAIT_S,
+    with_context: bool = False,
+) -> Check:
+    """Open one real session per language and wait for it to answer.
 
     `factory` is any SessionFactory; production passes
     `live.build_factory(genai.Client(api_key=...))`. The user's languages are
     probed because they are the part most likely to be wrong.
+
+    Opening is not the test. `open()` returns before it has connected, so no
+    server-side refusal can raise out of it: a bad key, a rejected language or
+    a rejected --context arrives later, as a Closed. This used to open and
+    close at once, and reported success against the real API with an invalid
+    key while the log said `1007 ... API key not valid`.
+
+    `with_context` only words the report: the factory already carries the
+    instruction. It is the second user-supplied thing in the setup message,
+    so a refusal says to rule it out.
     """
     for language in languages:
         try:
@@ -176,17 +236,28 @@ def check_live_session(factory, languages: tuple[str, ...] = ("en",)) -> Check:
             return Check(
                 "live session", False, f"{language}: {type(exc).__name__}: {exc}"
             )
+        problem = None
         try:
-            session.close()
-        except Exception as exc:
-            return Check(
-                "live session", False, f"{language}: opened but failed to close: {exc}"
-            )
+            problem = _why_no_audio(session, wait_s)
+        finally:
+            # Refused or not, an open session is one being billed.
+            try:
+                session.close()
+            except Exception as exc:
+                problem = problem or f"opened but failed to close: {exc}"
+        if problem is not None:
+            if with_context:
+                problem += (
+                    " (sent with --context; if this passes without it, the "
+                    "context file is what the server refuses)"
+                )
+            return Check("live session", False, f"{language}: {problem}")
     return Check(
         "live session",
         True,
-        "opened and closed a live-translate session for "
-        + ", ".join(languages),
+        "a live-translate session answered with audio for "
+        + ", ".join(languages)
+        + (", with the --context instruction" if with_context else ""),
     )
 
 

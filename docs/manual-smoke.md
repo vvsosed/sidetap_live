@@ -1,6 +1,6 @@
 # Manual smoke checklist
 
-The automated suite is 457 tests that run with no audio hardware, no network
+The automated suite is 496 tests that run with no audio hardware, no network
 and no credentials. That property is why it is worth having — and it is also
 exactly why it cannot answer anything below.
 
@@ -25,21 +25,26 @@ uv run sidetap-live doctor --their-lang ru-RU --my-lang en-US
 ```
 
 Name both languages. Without them the live-session probe opens `en` only,
-which proves the key and not the codes you are about to call with.
+which proves the key and not the codes you are about to call with. If the
+call will use `--context`, add `--context FILE` with the same file: the
+instruction goes into every session's setup message, and a file the server
+refuses would otherwise be found out mid-call.
 
 Every check `OK`, or at worst `WARN` on `speech activity`. A `WARN` there means
 `webrtcvad` is missing: session rotation can no longer wait for a gap in the
 output and idle-suspend never fires. The program still works; it costs more and
 rotates worse.
 
-**`live session` is the weakest check here, not the strongest** — do not read
-an `OK` as "the key works". It opens a session per language and closes it, but
-`sessions.open()` returns before the socket has connected, so a server-side
-refusal — revoked key, exhausted spending cap, a language the model will not
-take — arrives afterwards as a `Closed` that nothing in `doctor` reads, and
-the check still passes. A `FAIL` here is a local error: no SDK, or a client
-that would not construct. The refusal shows up in the call instead, which is
-what check 12 stages deliberately.
+**`live session` waits for an answer, and that is recent.** It opens a
+session per language and feeds it silence until audio comes back, up to ten
+seconds. `sessions.open()` returns before the socket has connected, so a
+server-side refusal arrives afterwards as a `Closed`; the check used to close
+the session without reading it, and passed with an invalid key. Verified
+against the real API: an invalid key and a language code that does not exist
+each `FAIL` with the server's own words, and two languages with a context file
+pass in about seven seconds. **Not staged: a spending cap, and a context file
+the server refuses.** An `OK` means the setup was accepted. It does not mean
+the session survives speech, which is still what check 12 stages deliberately.
 
 ---
 
@@ -178,9 +183,13 @@ The only check that needs a second human.
 
 Ask them, unprompted: **what is the quality like?** Record their own words, not
 your interpretation of them. Ask specifically whether names came through — this
-program has no equivalent of sidetap's `--phrase` hints, so names are entirely
-at the model's mercy. Experiment 5 found eight technical terms survived intact
-and consistent, but **personal names are untested.**
+program has no equivalent of sidetap's `--phrase` hints, which boost
+recognition. Experiment 5 found eight technical terms survived intact and
+consistent, but **personal names are untested.** `--context` can name them, and
+experiment 7 measured that it changes how a term is rendered; it could not
+measure whether it changes what is heard. If names matter on this call, run it
+with `--context` naming them and write down whether they came through — a real
+call is the only thing that can answer that.
 
 ### 10. Overlap actually rises — this is the experiment
 
@@ -433,11 +442,24 @@ this checklist is for — treat these as unconfirmed until it has been run:
   foreground - if either regresses, the class is still set and every test
   still passes while nothing on screen changes.
 
+- **`--context` sends a system instruction to both directions.** Measured on
+  a fed clip only, one run in OUT's shape: the session kept translating, and
+  took one glossary term of two (`docs/experiments/07-chunk-size.md`). On the
+  first call with `--context`, do checks 8 and 9 deliberately — OUT has no raw
+  path, so an instruction that upsets it is silence for the remote party — and
+  sit through a rotation (check 5): the instruction is re-sent on every open,
+  which a fake session can assert and only a nine-minute call can show. Do
+  check 7 as well: no session with an instruction has been fed audio already
+  in its target language, so whether IN still falls silent and lets the raw
+  voice through is unmeasured.
+
 ## Things that are known-untested
 
 Not in scope for this checklist, recorded so nobody assumes otherwise:
 
-- **Personal names.** Experiment 5 covered technical vocabulary only.
+- **Personal names.** Experiment 5 covered technical vocabulary only, and
+  experiment 7's glossary changed how terms were rendered, not whether they
+  were heard. Whether naming someone in `--context` helps is unmeasured.
 - **Your own voice on OUT.** Experiment 5 used a YouTube speaker with a
   comparable accent, not yours. A rerun with your own microphone is a
   five-minute job and the only way to settle it.

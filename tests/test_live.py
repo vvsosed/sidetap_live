@@ -466,3 +466,61 @@ async def test_closing_a_session_on_purpose_is_not_logged_as_a_failure(caplog):
         if r.levelno >= logging.ERROR and "abnormally" in r.getMessage()
     ]
     assert not shouted, f"a close we asked for was logged as a failure: {said}"
+
+
+def test_an_instruction_is_sent_as_a_top_level_system_instruction():
+    """--context reaches the model beside translation_config, not instead of it.
+
+    Measured in docs/experiments/07-chunk-size.md: with the instruction at
+    the top level the glossary was obeyed and the session still interpreted.
+    The second half of this test is the guard that matters - whatever carries
+    the instruction must not move translation_config under generation_config,
+    which connects and yields a conversational agent.
+    """
+    config = build_config(
+        target_lang="ru", echo=False, handle=None, instruction="People: Ingrid, Mateo."
+    )
+    assert config.system_instruction.parts[0].text == "People: Ingrid, Mateo."
+    assert config.translation_config is not None
+    assert config.generation_config is None
+
+
+def test_no_instruction_sends_no_system_instruction():
+    """A call without --context must send exactly what it sent before."""
+    config = build_config(target_lang="ru", echo=False, handle=None, instruction=None)
+    assert config.system_instruction is None
+
+
+def test_every_session_the_factory_opens_carries_the_instruction():
+    """A rotation or a reconnect is a NEW session from the same factory.
+
+    The server takes a system instruction only in the setup message, so one
+    that rode on the first open alone would hold for nine minutes and vanish
+    at the first GoAway: the glossary gone mid-call, with nothing on screen.
+    """
+    import contextlib
+
+    from sidetap_live.live import build_factory
+
+    seen = []
+
+    class _Session:
+        async def send_realtime_input(self, **kwargs):
+            await asyncio.sleep(0.01)
+
+        async def receive(self):
+            return
+            yield  # pragma: no cover - makes this an async generator
+
+    @contextlib.asynccontextmanager
+    async def connect(*, model, config):
+        seen.append(config)
+        yield _Session()
+
+    client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=connect)))
+    factory = build_factory(client, instruction="People: Ingrid.")
+    for handle in (None, "resumed"):
+        list(factory.open("ru", echo=False, handle=handle).events())
+
+    assert [c.system_instruction.parts[0].text for c in seen] == ["People: Ingrid."] * 2
+    assert seen[1].session_resumption.handle == "resumed"

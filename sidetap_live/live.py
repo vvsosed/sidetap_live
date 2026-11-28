@@ -126,7 +126,9 @@ def normalise_language(code: str) -> str:
     return "-".join(kept)
 
 
-def build_config(*, target_lang: str, echo: bool, handle: str | None):
+def build_config(
+    *, target_lang: str, echo: bool, handle: str | None, instruction: str | None = None
+):
     """The session config, as the SDK's own typed objects.
 
     `translation_config` is a TOP-LEVEL field of LiveConnectConfig, despite
@@ -137,11 +139,27 @@ def build_config(*, target_lang: str, echo: bool, handle: str | None):
 
     `session_resumption` and `context_window_compression` are top-level too.
 
+    `instruction` is the user's --context, sent as `system_instruction`. It
+    is the one documented way to tell this model anything beyond the target
+    language, and it was measured beside `translation_config` rather than
+    assumed: a three-term glossary was obeyed in both of two runs, with onset,
+    speech time and fragment size unchanged, so the session was still an
+    interpreter (docs/experiments/07-chunk-size.md). With echo on, OUT's
+    shape, a session given one spoke for 45.3 s against 46.6 s without, and
+    took one glossary term of two. The field is left out altogether when
+    there is no instruction, so a call without --context sends exactly what
+    it sent before the flag existed.
+
     The SDK is imported lazily so the package imports without it.
     """
     from google.genai import types
 
+    extra = {}
+    if instruction:
+        extra["system_instruction"] = types.Content(parts=[types.Part(text=instruction)])
+
     return types.LiveConnectConfig(
+        **extra,
         response_modalities=["AUDIO"],
         translation_config=types.TranslationConfig(
             target_language_code=normalise_language(target_lang),
@@ -314,14 +332,28 @@ class GeminiLiveSession:
                 return
 
 
-def build_factory(client, *, model: str = MODEL):
-    """A SessionFactory closing over one genai client."""
+def build_factory(client, *, model: str = MODEL, instruction: str | None = None):
+    """A SessionFactory closing over one genai client.
+
+    `instruction` is closed over too, not passed per open: the server takes
+    a system instruction only in the setup message, and a rotation or a
+    reconnect is a new session. A rotation's replacement is opened with no
+    handle, so it knows only what its own setup says: riding on the first
+    open alone, the glossary would stop at the first GoAway, nine minutes
+    in. A reconnect does pass a handle, and whether the handle carries the
+    instruction is unproven (docs/experiments/07-chunk-size.md: one run each
+    way, and the one without it both missed the counted term and used
+    another glossary rendering). It is sent again regardless; a session
+    reopened WITH it used the term at 2 of 2 mentions.
+    """
 
     class _Factory:
         def open(self, target_lang: str, *, echo: bool, handle: str | None = None):
             return GeminiLiveSession(
                 connect=client.aio.live.connect,
-                config=build_config(target_lang=target_lang, echo=echo, handle=handle),
+                config=build_config(
+                    target_lang=target_lang, echo=echo, handle=handle, instruction=instruction
+                ),
                 model=model,
             )
 
