@@ -427,7 +427,7 @@ Real, current limitations — not aspirational TODOs.
   ru↔en Teams calls, and three of this program's worst bugs passed every
   offline test and showed up only on one. What those calls did not cover is
   `docs/manual-smoke.md`, worked through as a checklist: fifteen items, every
-  one of them something the 502 automated tests structurally cannot reach, and
+  one of them something the 509 automated tests structurally cannot reach, and
   a list at its end of changes no run has exercised yet.
 
 ## More detail

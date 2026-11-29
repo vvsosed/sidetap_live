@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import html
 
 import pytest
 from textual.widgets._footer import FooterKey
@@ -8,6 +9,7 @@ from sidetap_live.metrics import Health, Metrics
 from sidetap_live.tui import (
     REFRESH_HZ,
     SidetapLiveApp,
+    Tail,
     format_lag,
     format_rotations,
     format_state,
@@ -532,16 +534,29 @@ async def test_a_direction_suspended_by_mute_says_so_on_out_only():
         assert "suspended" in line_in and "(mute)" not in line_in, line_in
 
 
-def _fill_both_streams(metrics: Metrics, direction: Direction = Direction.IN) -> None:
-    """As much text as a pane ever holds, with a marker at each end of it."""
+def _marked(name: str) -> str:
+    """As much text as one stream ever holds, with a marker at each end."""
     from sidetap_live.metrics import LIVE_TEXT_CHARS
 
+    first, last = f"FIRST{name} ", f" LAST{name}"
     filler = "word " * LIVE_TEXT_CHARS
-    metrics.append_text(
-        direction,
-        source=("OLDEST " + filler)[: LIVE_TEXT_CHARS],
-        target=(filler[: LIVE_TEXT_CHARS - 7] + " NEWEST"),
-    )
+    return first + filler[: LIVE_TEXT_CHARS - len(first) - len(last)] + last
+
+
+def _fill_both_streams(metrics: Metrics, direction: Direction = Direction.IN) -> None:
+    """A pane as full as it gets: FIRSTHEARD...LASTHEARD over FIRSTSAID...LASTSAID."""
+    metrics.append_text(direction, source=_marked("HEARD"), target=_marked("SAID"))
+
+
+def _rows_shown(app, selector: str) -> int:
+    """How many of a widget's rows are on screen, after clipping and scrolling."""
+    return app.screen.find_widget(app.query_one(selector)).visible_region.height
+
+
+def _painted(app) -> str:
+    """The screen as text. A widget's `content` is what it was handed; only
+    this shows what markup, clipping and scrolling left of it."""
+    return html.unescape(app.export_screenshot()).replace("\xa0", " ")
 
 
 async def _settle(app, pilot) -> None:
@@ -582,22 +597,49 @@ async def test_the_status_line_is_not_pushed_out_of_a_small_pane():
         await _settle(app, pilot)
         pane, stats = app.query_one("#pane-in"), app.query_one("#stats-in")
         assert stats.region.bottom == pane.content_region.bottom
-        assert "backlog" in app.export_screenshot()
+        # Two, not "any": the empty OUT pane paints a status line of its own,
+        # so one alone says nothing about the full pane above it. And not
+        # "backlog", which the footer's `f` key spells out as well.
+        assert _painted(app).count("offset") == 2, "a status line is not painted"
 
 
 @pytest.mark.asyncio
-async def test_a_pane_too_small_for_its_text_keeps_the_newest_translation():
-    """Pinning the status line takes rows from the text, and the text must
-    give up its oldest end, not its newest: the last words of the
-    translation are the ones being read."""
+async def test_a_pane_too_small_for_its_text_keeps_the_end_of_both_streams():
+    """Pinning the status line takes rows from the text, and each stream must
+    give up its oldest end, not its newest: the last words are the ones being
+    read.
+
+    Each stream, not the two as one block. Scrolled together, the translation
+    alone filled the four rows an 80x24 terminal leaves, and the original it
+    is checked against was not on screen at all.
+    """
     metrics = Metrics()
     _fill_both_streams(metrics)
     app = SidetapLiveApp(metrics=metrics, session=None)
     async with app.run_test(size=(80, 24)) as pilot:
         await _settle(app, pilot)
-        shown = app.export_screenshot()
-        assert "NEWEST" in shown, "the end of the translation is cut off"
-        assert "OLDEST" not in shown, "the pane fits after all: this proves nothing"
+        shown = _painted(app)
+        assert "LASTSAID" in shown, "the end of the translation is cut off"
+        assert "LASTHEARD" in shown, "the original gave way to the translation"
+        assert "FIRSTSAID" not in shown and "FIRSTHEARD" not in shown, (
+            "the pane fits after all: this proves nothing"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_short_original_leaves_its_rows_to_the_translation():
+    """Half the text rows is a ceiling on the original, not its share: a row
+    it does not need is one more row of the translation."""
+    metrics = Metrics()
+    metrics.append_text(Direction.IN, source="short", target=_marked("SAID"))
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(app, pilot)
+        rows = app.query_one("#text-in").region.height
+        assert rows >= 4, "too small a pane to tell a ceiling from a share"
+        assert _rows_shown(app, "#source-in") == 1
+        assert _rows_shown(app, "#target-in") == rows - 1
+        assert "LASTSAID" in _painted(app)
 
 
 @pytest.mark.asyncio
@@ -608,10 +650,13 @@ async def test_a_pane_with_room_shows_all_of_its_text_from_the_top():
     app = SidetapLiveApp(metrics=metrics, session=None)
     async with app.run_test(size=(100, 30)) as pilot:
         await _settle(app, pilot)
-        shown = app.export_screenshot()
-        assert "OLDEST" in shown and "NEWEST" in shown
+        shown = _painted(app)
+        for marker in ("FIRSTHEARD", "LASTHEARD", "FIRSTSAID", "LASTSAID"):
+            assert marker in shown, f"{marker} is not on screen"
         title, source = app.query_one("#title-in"), app.query_one("#source-in")
+        target = app.query_one("#target-in")
         assert source.region.y == title.region.bottom, "a gap opened under the title"
+        assert target.region.y == source.region.bottom, "a gap opened above the translation"
 
 
 @pytest.mark.asyncio
@@ -629,11 +674,111 @@ async def test_the_error_line_joins_the_status_line_at_the_bottom():
 
 
 @pytest.mark.asyncio
-async def test_the_text_area_cannot_take_the_keyboard():
-    """It scrolls, and a scrolling container that takes focus would swallow
+async def test_the_text_areas_cannot_take_the_keyboard():
+    """They scroll, and a scrolling container that takes focus would swallow
     the arrow keys and sit between the user and the hotkeys."""
     app = SidetapLiveApp(metrics=Metrics(), session=None)
     async with app.run_test() as pilot:
         await pilot.pause()
-        for direction in Direction:
-            assert app.query_one(f"#text-{direction.value}").can_focus is False
+        areas = list(app.query(Tail))
+        assert len(areas) == 2 * len(Direction), "an area is missing from the check"
+        for area in areas:
+            assert area.can_focus is False, area
+
+
+@pytest.mark.asyncio
+async def test_a_new_row_of_translation_is_on_screen_in_the_frame_that_adds_it():
+    """Scrolling to the end AFTER the layout painted one frame per new row
+    with the newest words below the fold, and then a second one with them.
+
+    Judged at every layout, since the settled screen is right either way.
+    """
+    metrics = Metrics()
+    # Enough to fill the rows an 80x24 pane has, so that each new row scrolls.
+    metrics.append_text(Direction.IN, source=_marked("HEARD"), target="word " * 30)
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(app, pilot)
+        newest = ""
+        late: list[str] = []
+
+        def judge(_screen) -> None:
+            if newest and newest not in _painted(app):
+                late.append(newest)
+
+        app.screen.screen_layout_refresh_signal.subscribe(app, judge, immediate=True)
+        # Twelve words wrap onto a new row twice at this width.
+        for count in range(12):
+            newest = f"said{count:02d}"
+            metrics.append_text(Direction.IN, target=f" {newest}")
+            await _settle(app, pilot)
+
+        assert not late, f"laid out without the word just added: {late}"
+
+
+@pytest.mark.asyncio
+async def test_the_mouse_wheel_cannot_scroll_the_newest_words_away(monkeypatch):
+    """The text holds 240 characters, so there is nothing to scroll back to:
+    the wheel only hid the newest words until the next refresh put them back.
+    """
+    from textual import events
+
+    # No tick during the test: a refresh that scrolls back is the flicker
+    # this is about, and it would hide the scroll from the assertion.
+    monkeypatch.setattr("sidetap_live.tui.REFRESH_HZ", 0.001)
+    metrics = Metrics()
+    _fill_both_streams(metrics)
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(app, pilot)
+        for line in ("#source-in", "#target-in"):
+            under_the_pointer = app.query_one(line)
+            under_the_pointer.post_message(
+                events.MouseScrollUp(
+                    under_the_pointer, x=1, y=0, delta_x=0, delta_y=-1,
+                    button=0, shift=False, meta=False, ctrl=False,
+                )
+            )
+        for _ in range(3):
+            await pilot.pause()
+        shown = _painted(app)
+        assert "LASTHEARD" in shown, "the wheel scrolled the original"
+        assert "LASTSAID" in shown, "the wheel scrolled the translation"
+
+
+@pytest.mark.asyncio
+async def test_square_brackets_in_the_text_are_shown_as_they_were_said():
+    """The transcript and the server's messages are text, not markup.
+
+    Read as markup, `[inaudible]` is a style tag: it vanishes from the pane
+    without a trace, and what is left reads as a complete sentence.
+    """
+    metrics = Metrics()
+    metrics.append_text(
+        Direction.IN,
+        source="he said [inaudible] and left",
+        target="он сказал [неразборчиво] и ушёл",
+    )
+    metrics.set_session_error(Direction.IN, "1007 [INVALID_ARGUMENT] bad language")
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(app, pilot)
+        shown = _painted(app)
+        for literal in ("[inaudible]", "[неразборчиво]", "[INVALID_ARGUMENT]"):
+            assert literal in shown, f"{literal} was read as markup"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line", ["source", "target", "error"])
+async def test_a_stray_closing_tag_does_not_take_the_dashboard_down(line):
+    """`[/b]` with nothing open is a MarkupError, raised inside the 10 Hz
+    refresh: the dashboard dies, and the call is torn down with it."""
+    metrics = Metrics()
+    if line == "error":
+        metrics.set_session_error(Direction.IN, "see [/b] above")
+    else:
+        metrics.append_text(Direction.IN, **{line: "see [/b] above"})
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(app, pilot)
+        assert "see [/b] above" in _painted(app)
