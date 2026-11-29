@@ -28,6 +28,13 @@ REFRESH_HZ = 10
 MARKERS = {Health.OK: "●", Health.RETRYING: "◐", Health.FAILED: "○"}
 TITLES = {Direction.IN: "THEM → you", Direction.OUT: "YOU → them"}
 
+# For every line whose words come from outside this program: the two
+# transcripts and the server's own error. A Static reads its text as markup
+# unless told otherwise, so `[inaudible]` was a style tag and vanished, and a
+# `[/b]` with nothing open raised MarkupError inside the refresh, which ends
+# the dashboard and with it the call.
+AS_TEXT = {"markup": False}
+
 
 def health_marker(health: Health) -> str:
     return MARKERS[health]
@@ -61,12 +68,60 @@ def format_state(state: SessionState, held_by: str | None = None) -> str:
     return state.value
 
 
+class Tail(Vertical):
+    """A text area that shows the END of what it holds, and stays there.
+
+    Anchored, not scrolled from refresh_from_metrics: Textual applies an
+    anchor during the layout itself, where a scroll_end() from the refresh
+    is deferred until after it. Each new row of text was painted once below
+    the fold and then a second time in view.
+
+    Not scrollable by hand, because there is nothing to scroll back to - the
+    text is a 240-character tail - and one click of the wheel releases an
+    anchor until the user scrolls back down: the newest words left the
+    screen. A Vertical and not VerticalScroll for the same reason at the
+    keyboard: that one takes focus, and with it the arrow keys.
+    """
+
+    DEFAULT_CSS = """
+    Tail { overflow-y: auto; scrollbar-size: 0 0; }
+    """
+
+    @property
+    def allow_vertical_scroll(self) -> bool:
+        return False
+
+    def on_mount(self) -> None:
+        self.anchor()
+
+
 class SidetapLiveApp(App):
     CSS = """
     Screen { layout: vertical; }
     .pane { border: round $primary; padding: 1 2; height: 1fr; }
     .pane.alarm { border: heavy $error; }
     .title { text-style: bold; }
+    /* The text takes whatever the title and the status block leave, which is
+       what keeps the status block on the pane's last rows: under the text it
+       moved down a row each time a line wrapped, and on an 80x24 terminal a
+       full pane pushed it past the border.
+
+       When that is fewer rows than the text needs, each stream keeps its
+       NEWEST rows (see Tail). Each, not the two as one block: scrolled
+       together, the translation alone filled the four rows an 80x24 pane
+       leaves, and the original it is checked against was off screen. The
+       original takes up to half; the translation takes the rest, including
+       any row the original does not use. */
+    .text { height: 1fr; }
+    .heard { height: auto; max-height: 50%; }
+    /* `.said` is capped at its slot, never stretched to it. Textual applies
+       an anchor without clamping it at zero, so a Tail with rows to spare is
+       drawn against its BOTTOM edge: at `height: 1fr` a translation shorter
+       than its area sat down on the status line, with blank rows between it
+       and the original. */
+    .rest { height: 1fr; }
+    .said { height: auto; max-height: 100%; }
+    .status { height: auto; }
     .interim { color: $text-muted; }
     .target { text-style: bold; }
     .stats { color: $text-muted; }
@@ -109,10 +164,29 @@ class SidetapLiveApp(App):
             suffix = direction.value
             yield Vertical(
                 Static(TITLES[direction], classes="title", id=f"title-{suffix}"),
-                Static("", classes="interim", id=f"source-{suffix}"),
-                Static("", classes="target", id=f"target-{suffix}"),
-                Static("", classes="stats", id=f"stats-{suffix}"),
-                Static("", classes="error", id=f"error-{suffix}"),
+                Vertical(
+                    Tail(
+                        Static("", classes="interim", id=f"source-{suffix}", **AS_TEXT),
+                        classes="heard",
+                        id=f"heard-{suffix}",
+                    ),
+                    Vertical(
+                        Tail(
+                            Static("", classes="target", id=f"target-{suffix}", **AS_TEXT),
+                            classes="said",
+                            id=f"said-{suffix}",
+                        ),
+                        classes="rest",
+                    ),
+                    classes="text",
+                    id=f"text-{suffix}",
+                ),
+                Vertical(
+                    Static("", classes="stats", id=f"stats-{suffix}"),
+                    Static("", classes="error", id=f"error-{suffix}", **AS_TEXT),
+                    classes="status",
+                    id=f"status-{suffix}",
+                ),
                 classes="pane",
                 id=f"pane-{suffix}",
             )
