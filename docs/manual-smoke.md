@@ -1,6 +1,6 @@
 # Manual smoke checklist
 
-The automated suite is 496 tests that run with no audio hardware, no network
+The automated suite is 502 tests that run with no audio hardware, no network
 and no credentials. That property is why it is worth having — and it is also
 exactly why it cannot answer anything below.
 
@@ -452,6 +452,15 @@ this checklist is for — treat these as unconfirmed until it has been run:
   check 7 as well: no session with an instruction has been fed audio already
   in its target language, so whether IN still falls silent and lets the raw
   voice through is unmeasured.
+
+- **The status line is pinned to the bottom of each pane.** It used to sit
+  under the text and move down as lines wrapped, and on an 80x24 terminal a
+  full pane pushed it out of sight. The text area now scrolls, with no
+  scrollbar, so a pane too small for its text drops its oldest lines and
+  keeps the end of the translation. Checked against Textual's headless
+  renderer at 100x30 and 80x24, not in a real terminal: on a call, watch that
+  the status line stays put while the text grows, and shrink the window until
+  the text no longer fits to see that the newest words stay visible.
 
 ## Things that are known-untested
 

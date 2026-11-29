@@ -67,6 +67,17 @@ class SidetapLiveApp(App):
     .pane { border: round $primary; padding: 1 2; height: 1fr; }
     .pane.alarm { border: heavy $error; }
     .title { text-style: bold; }
+    /* The text takes whatever the title and the status block leave, which is
+       what keeps the status block on the pane's last rows: under the text it
+       moved down a row each time a line wrapped, and on an 80x24 terminal a
+       full pane pushed it past the border.
+
+       It scrolls, with no scrollbar, so that a pane too small for its text
+       gives up the OLDEST lines: refresh_from_metrics keeps it at its end.
+       Clipped instead, it would hide the newest words of the translation
+       behind rows the pinned status block now takes. */
+    .text { height: 1fr; overflow-y: auto; scrollbar-size: 0 0; }
+    .status { height: auto; }
     .interim { color: $text-muted; }
     .target { text-style: bold; }
     .stats { color: $text-muted; }
@@ -109,10 +120,20 @@ class SidetapLiveApp(App):
             suffix = direction.value
             yield Vertical(
                 Static(TITLES[direction], classes="title", id=f"title-{suffix}"),
-                Static("", classes="interim", id=f"source-{suffix}"),
-                Static("", classes="target", id=f"target-{suffix}"),
-                Static("", classes="stats", id=f"stats-{suffix}"),
-                Static("", classes="error", id=f"error-{suffix}"),
+                # A plain Vertical made scrollable in CSS, not VerticalScroll:
+                # that one takes focus, and with it the arrow keys.
+                Vertical(
+                    Static("", classes="interim", id=f"source-{suffix}"),
+                    Static("", classes="target", id=f"target-{suffix}"),
+                    classes="text",
+                    id=f"text-{suffix}",
+                ),
+                Vertical(
+                    Static("", classes="stats", id=f"stats-{suffix}"),
+                    Static("", classes="error", id=f"error-{suffix}"),
+                    classes="status",
+                    id=f"status-{suffix}",
+                ),
                 classes="pane",
                 id=f"pane-{suffix}",
             )
@@ -141,6 +162,9 @@ class SidetapLiveApp(App):
             suffix = direction.value
             self.query_one(f"#source-{suffix}", Static).update(state.source)
             self.query_one(f"#target-{suffix}", Static).update(state.target)
+            # Deferred by Textual until the new text has been laid out. A
+            # pane that fits has nowhere to scroll to and stays as it is.
+            self.query_one(f"#text-{suffix}").scroll_end(animate=False)
             # Named, not merely coloured: NO AUDIO (nothing arriving) and
             # DEAD AIR (speech in, nothing out) need different fixes.
             if state.no_audio:

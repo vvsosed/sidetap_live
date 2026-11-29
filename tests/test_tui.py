@@ -530,3 +530,110 @@ async def test_a_direction_suspended_by_mute_says_so_on_out_only():
         line_out = str(app.query_one("#stats-out", Static).content)
         assert "suspended (mute)" in line_out, line_out
         assert "suspended" in line_in and "(mute)" not in line_in, line_in
+
+
+def _fill_both_streams(metrics: Metrics, direction: Direction = Direction.IN) -> None:
+    """As much text as a pane ever holds, with a marker at each end of it."""
+    from sidetap_live.metrics import LIVE_TEXT_CHARS
+
+    filler = "word " * LIVE_TEXT_CHARS
+    metrics.append_text(
+        direction,
+        source=("OLDEST " + filler)[: LIVE_TEXT_CHARS],
+        target=(filler[: LIVE_TEXT_CHARS - 7] + " NEWEST"),
+    )
+
+
+async def _settle(app, pilot) -> None:
+    """Repaint from the metrics and let the deferred layout and scroll land."""
+    app.refresh_from_metrics()
+    for _ in range(3):
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_the_status_line_stays_at_the_bottom_while_the_text_grows():
+    """It sat under the text, so it moved down a row every time a line wrapped.
+
+    The numbers on it are read at a glance, mid-call, and a line that is
+    somewhere else each time is one that has to be found first.
+    """
+    metrics = Metrics()
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(app, pilot)
+        pane, stats = app.query_one("#pane-in"), app.query_one("#stats-in")
+        empty = stats.region
+        assert empty.bottom == pane.content_region.bottom, "not on the pane's last row"
+
+        _fill_both_streams(metrics)
+        await _settle(app, pilot)
+
+        assert stats.region == empty, "the status line moved when the text grew"
+
+
+@pytest.mark.asyncio
+async def test_the_status_line_is_not_pushed_out_of_a_small_pane():
+    """On an 80x24 terminal a full pane pushed it past the border, unseen."""
+    metrics = Metrics()
+    _fill_both_streams(metrics)
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(app, pilot)
+        pane, stats = app.query_one("#pane-in"), app.query_one("#stats-in")
+        assert stats.region.bottom == pane.content_region.bottom
+        assert "backlog" in app.export_screenshot()
+
+
+@pytest.mark.asyncio
+async def test_a_pane_too_small_for_its_text_keeps_the_newest_translation():
+    """Pinning the status line takes rows from the text, and the text must
+    give up its oldest end, not its newest: the last words of the
+    translation are the ones being read."""
+    metrics = Metrics()
+    _fill_both_streams(metrics)
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _settle(app, pilot)
+        shown = app.export_screenshot()
+        assert "NEWEST" in shown, "the end of the translation is cut off"
+        assert "OLDEST" not in shown, "the pane fits after all: this proves nothing"
+
+
+@pytest.mark.asyncio
+async def test_a_pane_with_room_shows_all_of_its_text_from_the_top():
+    """Keeping the newest line in view must not scroll a pane that fits."""
+    metrics = Metrics()
+    _fill_both_streams(metrics)
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(app, pilot)
+        shown = app.export_screenshot()
+        assert "OLDEST" in shown and "NEWEST" in shown
+        title, source = app.query_one("#title-in"), app.query_one("#source-in")
+        assert source.region.y == title.region.bottom, "a gap opened under the title"
+
+
+@pytest.mark.asyncio
+async def test_the_error_line_joins_the_status_line_at_the_bottom():
+    """The server's reason belongs with the alarm it explains, not mid-pane."""
+    metrics = Metrics()
+    metrics.set_session_error(Direction.IN, "1011 exceeded its spending cap")
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _settle(app, pilot)
+        pane = app.query_one("#pane-in")
+        stats, error = app.query_one("#stats-in"), app.query_one("#error-in")
+        assert error.region.bottom == pane.content_region.bottom
+        assert stats.region.bottom == error.region.y
+
+
+@pytest.mark.asyncio
+async def test_the_text_area_cannot_take_the_keyboard():
+    """It scrolls, and a scrolling container that takes focus would swallow
+    the arrow keys and sit between the user and the hotkeys."""
+    app = SidetapLiveApp(metrics=Metrics(), session=None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        for direction in Direction:
+            assert app.query_one(f"#text-{direction.value}").can_focus is False
