@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .adapters import MIN_PW_VERSION, installed_pw_version
 from .graph import PwGraph
+from .live import MODEL
 from .routing import VIRTMIC_CONFIG, VIRTMIC_CONFIG_PATH, VIRTMIC_SINK, VIRTMIC_SOURCE
 from .types import BLOCK_BYTES, BLOCK_MS, AudioOut, Closed
 
@@ -171,8 +172,12 @@ def check_activity(detector=None) -> Check:
     return Check("speech activity", True, "webrtcvad available")
 
 
-def _why_no_audio(session, wait_s: float) -> str | None:
+def _why_no_audio(session, wait_s: float) -> tuple[str, bool] | None:
     """Feed `session` silence until it answers with audio. None means it did.
+
+    Otherwise the reason, and whether the server REFUSED the session, which
+    is a `Closed`. A session that stays open and silent was not refused, and
+    the two point at different things.
 
     Audio is the proof, and nothing less is. The model streams output for as
     long as a session is healthy, translating or not, so a session that has
@@ -190,9 +195,9 @@ def _why_no_audio(session, wait_s: float) -> str | None:
                 verdict.put(None)
                 return
             if isinstance(event, Closed):
-                verdict.put(event.reason or "closed without a reason")
+                verdict.put((event.reason or "closed without a reason", True))
                 return
-        verdict.put("ended without sending audio")
+        verdict.put(("ended without sending audio", False))
 
     threading.Thread(target=watch, daemon=True, name="doctor-probe").start()
     silence = bytes(BLOCK_BYTES)
@@ -203,7 +208,15 @@ def _why_no_audio(session, wait_s: float) -> str | None:
             return verdict.get(timeout=BLOCK_MS / 1000)
         except queue.Empty:
             continue
-    return f"connected, but no audio came back within {wait_s:g} s"
+    return (f"connected, but no audio came back within {wait_s:g} s", False)
+
+
+def _english_first(languages: tuple[str, ...]) -> tuple[str, ...]:
+    """`languages` with an English one in front, adding "en" if none is named."""
+    for index, language in enumerate(languages):
+        if language.lower().replace("_", "-").split("-")[0] == "en":
+            return (language, *languages[:index], *languages[index + 1 :])
+    return ("en", *languages)
 
 
 def check_live_session(
@@ -212,6 +225,7 @@ def check_live_session(
     *,
     wait_s: float = PROBE_WAIT_S,
     with_context: bool = False,
+    model: str | None = None,
 ) -> Check:
     """Open one real session per language and wait for it to answer.
 
@@ -228,7 +242,29 @@ def check_live_session(
     `with_context` only words the report: the factory already carries the
     instruction. It is the second user-supplied thing in the setup message,
     so a refusal says to rule it out.
+
+    `model` words the report too: the factory already opens it. A pass
+    names it, because two models get probed in one sitting. A failure on one
+    that is not the default says to rule the model out: a model still rolling
+    out is refused per key, in words that need not say so.
+
+    It also orders the probes. Another model is asked for English FIRST, and
+    for "en" if no English was named, because English is the one language a
+    live-translate model can be assumed to take. Probed in the order given, a
+    first language that model refuses read as "this key cannot use that
+    model". With English first, a refusal there is about the key, the model
+    or the network, and any refusal after it is about the language.
+
+    Neither hint is given once the setup message is known to be good: after
+    an earlier language answered, or after this session did and only its
+    close failed. Every session carries the same model and instruction, so
+    one that spoke has had both accepted. And only a refusal is called one:
+    a session that opened and stayed silent says nothing about the key.
     """
+    another_model = model is not None and model != MODEL
+    if another_model:
+        languages = _english_first(languages)
+    answered = False
     for language in languages:
         try:
             session = factory.open(language, echo=False)
@@ -236,9 +272,13 @@ def check_live_session(
             return Check(
                 "live session", False, f"{language}: {type(exc).__name__}: {exc}"
             )
-        problem = None
+        problem, refused, spoke = None, False, False
         try:
-            problem = _why_no_audio(session, wait_s)
+            verdict = _why_no_audio(session, wait_s)
+            if verdict is None:
+                spoke = True
+            else:
+                problem, refused = verdict
         finally:
             # Refused or not, an open session is one being billed.
             try:
@@ -246,16 +286,28 @@ def check_live_session(
             except Exception as exc:
                 problem = problem or f"opened but failed to close: {exc}"
         if problem is not None:
-            if with_context:
+            accepted = answered or spoke
+            if with_context and not accepted:
                 problem += (
                     " (sent with --context; if this passes without it, the "
                     "context file is what the server refuses)"
                 )
+            if another_model and not accepted:
+                problem += f" (opened on --model {model}; run this again without --model. " + (
+                    # A dead network and a model this key lacks are both a
+                    # Closed. Only the rerun tells them apart.
+                    "If that passes, this key cannot use that model; if it "
+                    "fails the same way, the model is not the cause)"
+                    if refused
+                    else "If that passes, the model is what fails, not the key)"
+                )
             return Check("live session", False, f"{language}: {problem}")
+        answered = True
     return Check(
         "live session",
         True,
-        "a live-translate session answered with audio for "
+        (f"{model} answered" if model else "a live-translate session answered")
+        + " with audio for "
         + ", ".join(languages)
         + (", with the --context instruction" if with_context else ""),
     )

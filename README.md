@@ -144,6 +144,7 @@ uv run sidetap-live run \
 | `--app` | substring of the name/binary shown by `devices` |
 | `--their-lang` / `--my-lang` | BCP-47 codes (`ru-RU`, `en-US`, `uk-UA`, …) |
 | `--context` | a text file telling the model what the call is about — see [Telling the model about the call](#telling-the-model-about-the-call). Off by default |
+| `--model` | the live-translate model both directions open. Defaults to `gemini-3.5-live-translate-preview`, the one every threshold in this program was measured on. A successor — `gemini-4-live-translate` came out on 2026-12-02 — is tried by naming it; ask `doctor --model NAME` first whether your key can use it |
 | `--mic` | an exact `node.name`, or a case-insensitive substring of its name or description; defaults to your default source |
 | `--duck-level` | how loud their original stays under the translation. `0.0` (default) replaces it; `0.2` is interpreter-booth mode |
 | `--no-echo-out` | when you already speak their language, send nothing rather than synthesised audio |
@@ -427,12 +428,12 @@ Real, current limitations — not aspirational TODOs.
   ru↔en Teams calls, and three of this program's worst bugs passed every
   offline test and showed up only on one. What those calls did not cover is
   `docs/manual-smoke.md`, worked through as a checklist: fifteen items, every
-  one of them something the 509 automated tests structurally cannot reach, and
+  one of them something the 554 automated tests structurally cannot reach, and
   a list at its end of changes no run has exercised yet.
 
 ## More detail
 
-- `docs/experiments/` — the eight measurements the design rests on, in seven
+- `docs/experiments/` — the nine measurements the design rests on, in eight
   files (one is an addendum to `01-connect.md`, because a real call found it
   rather than an experiment). Six of them contradicted either Google's
   documentation, the original design, or an earlier experiment: experiment 6

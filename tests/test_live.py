@@ -524,3 +524,40 @@ def test_every_session_the_factory_opens_carries_the_instruction():
 
     assert [c.system_instruction.parts[0].text for c in seen] == ["People: Ingrid."] * 2
     assert seen[1].session_resumption.handle == "resumed"
+
+
+def test_the_factory_opens_the_model_it_was_built_with():
+    """The one link between --model and the wire, on an open and on a reopen.
+
+    Every other test of --model stops at the call to build_factory, and every
+    fake connect() here took `model` and dropped it. With `model=model`
+    deleted from the factory the whole suite stayed green, while doctor said
+    the new model "answered with audio" and the transcript header named a
+    model that had not been used.
+    """
+    import contextlib
+
+    from sidetap_live.live import MODEL, build_factory
+
+    seen = []
+
+    class _Session:
+        async def send_realtime_input(self, **kwargs):
+            await asyncio.sleep(0.01)
+
+        async def receive(self):
+            return
+            yield  # pragma: no cover - makes this an async generator
+
+    @contextlib.asynccontextmanager
+    async def connect(*, model, config):
+        seen.append(model)
+        yield _Session()
+
+    client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=connect)))
+    factory = build_factory(client, model="gemini-4-live-translate")
+    for handle in (None, "resumed"):
+        list(factory.open("ru", echo=False, handle=handle).events())
+    list(build_factory(client).open("ru", echo=False).events())
+
+    assert seen == ["gemini-4-live-translate", "gemini-4-live-translate", MODEL]

@@ -325,3 +325,129 @@ def test_the_live_check_names_the_language_that_failed():
     check = check_live_session(factory, languages=("en", "xx"))
     assert not check.ok
     assert "xx: 1007" in check.detail
+
+
+def test_a_pass_names_the_model_that_answered():
+    """Two models are probed in one sitting; the report must say which."""
+    check = check_live_session(_ScriptedFactory(), model="gemini-4-live-translate")
+    assert check.ok and "gemini-4-live-translate" in check.detail
+
+
+def test_a_refusal_of_another_model_points_at_the_model():
+    """A model still rolling out is refused per key, in words that need not say so."""
+    factory = _ScriptedFactory(en=(Closed(reason="1008 policy violation"),))
+    check = check_live_session(factory, model="gemini-4-live-translate")
+    assert not check.ok and "--model" in check.detail
+
+
+def test_a_refusal_of_the_default_model_does_not_blame_the_model():
+    from sidetap_live.live import MODEL
+
+    factory = _ScriptedFactory(en=(Closed(reason="1007 invalid argument"),))
+    assert "--model" not in check_live_session(factory, model=MODEL).detail
+
+
+def test_a_refusal_after_the_model_has_answered_does_not_blame_the_model():
+    """The first language answered on this model, so the key can use it.
+
+    The hint was appended to every failure, so `xx` refused with a 1007 was
+    reported as "this key cannot use that model" about a model that had
+    spoken a second earlier.
+    """
+    factory = _ScriptedFactory(xx=(Closed(reason="1007 invalid argument"),))
+    check = check_live_session(
+        factory, languages=("en", "xx"), model="gemini-4-live-translate"
+    )
+    assert not check.ok and "xx: 1007" in check.detail
+    assert "--model" not in check.detail
+
+
+def test_a_model_that_connects_and_says_nothing_is_not_called_refused():
+    """No audio is not a refusal: the key may be fine and the model not."""
+    check = check_live_session(
+        _ScriptedFactory(en=()), wait_s=0.15, model="gemini-4-live-translate"
+    )
+    assert "--model" in check.detail, "the model is still the thing to rule out"
+    assert "cannot use" not in check.detail
+
+
+NEW_MODEL = "gemini-4-live-translate"
+
+
+def test_another_model_is_probed_in_english_first():
+    """English proves the key can use the model before a language can muddy it.
+
+    Probed in the order given, a first language that model refuses read as
+    "this key cannot use that model", and sent the user to their account for
+    a language code.
+    """
+    factory = _ScriptedFactory()
+    check = check_live_session(factory, languages=("ru-RU", "en-US"), model=NEW_MODEL)
+    assert check.ok
+    assert factory.opened == ["en-US", "ru-RU"]
+
+
+def test_another_model_is_probed_in_english_even_when_none_was_named():
+    factory = _ScriptedFactory()
+    check = check_live_session(factory, languages=("ru-RU", "uk-UA"), model=NEW_MODEL)
+    assert check.ok
+    assert factory.opened == ["en", "ru-RU", "uk-UA"]
+    assert "en, ru-RU, uk-UA" in check.detail, "the report names what was probed"
+
+
+def test_the_default_model_is_probed_in_the_order_given():
+    from sidetap_live.live import MODEL
+
+    factory = _ScriptedFactory()
+    check_live_session(factory, languages=("ru-RU", "en-US"), model=MODEL)
+    assert factory.opened == ["ru-RU", "en-US"]
+
+
+def test_a_language_another_model_refuses_is_not_blamed_on_the_key():
+    """The reviewer's case: the only language named is one that model refuses."""
+    factory = _ScriptedFactory(xx=(Closed(reason="1007 invalid argument"),))
+    check = check_live_session(factory, languages=("xx",), model=NEW_MODEL)
+    assert not check.ok and "xx: 1007" in check.detail
+    assert "cannot use" not in check.detail
+    assert factory.opened == ["en", "xx"]
+
+
+def test_a_refusal_of_another_model_says_how_to_tell_the_key_from_the_rest():
+    """A dead network is refused in the same shape as a model this key lacks.
+
+    Both arrive as a Closed. Only running it again without --model tells
+    them apart, so the hint says what each outcome of that means.
+    """
+    factory = _ScriptedFactory(
+        en=(Closed(reason="[Errno -3] Temporary failure in name resolution"),)
+    )
+    detail = check_live_session(factory, model=NEW_MODEL).detail
+    assert "without --model" in detail
+    assert "cannot use that model" in detail
+    assert "fails the same way" in detail
+
+
+def test_a_refusal_after_a_context_has_been_accepted_does_not_blame_the_context():
+    """Every session carries the same instruction, and the first one answered."""
+    factory = _ScriptedFactory(xx=(Closed(reason="1007 invalid argument"),))
+    check = check_live_session(factory, languages=("en", "xx"), with_context=True)
+    assert not check.ok and "xx: 1007" in check.detail
+    assert "--context" not in check.detail
+
+
+def test_a_session_that_answered_and_would_not_close_blames_nothing_it_sent():
+    """It spoke, so the model, the key and the context were all accepted."""
+
+    class _WillNotClose(FakeSession):
+        def close(self):
+            super().close()
+            raise RuntimeError("boom")
+
+    class _Factory:
+        def open(self, target_lang, *, echo, handle=None):
+            return _WillNotClose(AudioOut(pcm=b"\x00\x00"))
+
+    check = check_live_session(_Factory(), with_context=True, model=NEW_MODEL)
+    assert not check.ok and "failed to close: boom" in check.detail
+    assert "--context" not in check.detail
+    assert "--model" not in check.detail

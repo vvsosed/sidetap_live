@@ -73,7 +73,8 @@ def _doctor_with_a_recorded_probe(argv, idle_graph, monkeypatch):
 
     seen = {}
 
-    def build_factory(client, *, instruction=None):
+    def build_factory(client, *, model=None, instruction=None):
+        seen["built_with_model"] = model
         seen["instruction"] = instruction
         return "the factory"
 
@@ -549,3 +550,135 @@ def test_a_context_file_saved_as_utf_16_is_refused(tmp_path, capsys):
     with pytest.raises(SystemExit):
         parse("--context", str(path))
     assert "not UTF-8 text" in capsys.readouterr().err
+
+
+def test_the_model_is_the_measured_one_unless_another_is_named():
+    """Every figure this program rests on was measured on one model.
+
+    A successor is tried by naming it, never by becoming the default first:
+    docs/experiments holds three fixes that passed every offline test and
+    failed only on a live call.
+    """
+    from sidetap_live.live import MODEL
+
+    assert parse().model == MODEL
+    assert parse("--model", "gemini-4-live-translate").model == "gemini-4-live-translate"
+
+
+def test_an_empty_model_name_is_refused_before_the_call(capsys):
+    """The server would refuse it too, but only after the call is rerouted."""
+    with pytest.raises(SystemExit):
+        parse("--model", " ")
+    assert "must not be empty" in capsys.readouterr().err
+
+
+def test_doctor_probes_the_model_it_is_given(idle_graph, monkeypatch):
+    """Whether this key can use a model is found out before the call, not in it."""
+    seen = _doctor_with_a_recorded_probe(
+        ["doctor", "--model", "gemini-4-live-translate"], idle_graph, monkeypatch
+    )
+    assert seen["built_with_model"] == "gemini-4-live-translate"
+    assert seen["model"] == "gemini-4-live-translate", "the report must name it"
+
+
+def test_doctor_without_a_model_probes_the_default(idle_graph, monkeypatch):
+    from sidetap_live.live import MODEL
+
+    seen = _doctor_with_a_recorded_probe(["doctor"], idle_graph, monkeypatch)
+    assert seen["built_with_model"] == MODEL
+
+
+def test_a_model_id_pasted_with_its_prefix_is_the_same_model():
+    """The API's own listings print `models/<id>`, and the SDK takes either.
+
+    Kept as typed, the default model with its prefix read as another model:
+    doctor blamed the key for it and a dead direction named --model.
+    """
+    from sidetap_live.live import MODEL
+
+    assert parse("--model", f"models/{MODEL}").model == MODEL
+
+
+def test_a_bare_prefix_is_an_empty_model_name(capsys):
+    with pytest.raises(SystemExit):
+        parse("--model", "models/")
+    assert "must not be empty" in capsys.readouterr().err
+
+
+def _doctor_skipping_the_session(flags, idle_graph, monkeypatch):
+    # Hermetic for the reasons given at the first doctor test above.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr("sidetap_live.doctor.shutil.which", lambda name: None)
+    monkeypatch.setattr(
+        "sidetap_live.doctor.subprocess.run",
+        lambda *a, **k: type("R", (), {"returncode": 1, "stderr": "no session"})(),
+    )
+    return main(
+        ["doctor", "--no-api-check", *flags],
+        graph=FakeGraphSource(idle_graph),
+        launcher=FakeLauncher(),
+        linker=FakeLinker(),
+        clock=FakeClock(),
+    )
+
+
+def test_doctor_will_not_skip_the_session_a_model_is_tested_with(
+    idle_graph, monkeypatch, capsys
+):
+    """`--no-api-check` skips the live session, the only thing --model reaches.
+
+    It printed "All checks passed." without ever opening the model.
+    """
+    with pytest.raises(SystemExit):
+        _doctor_skipping_the_session(
+            ["--model", "gemini-4-live-translate"], idle_graph, monkeypatch
+        )
+    assert "--no-api-check" in capsys.readouterr().err
+
+
+def test_doctor_will_not_skip_the_session_a_context_is_tested_with(
+    idle_graph, tmp_path, monkeypatch, capsys
+):
+    path = tmp_path / "standup.txt"
+    path.write_text("People: Ingrid.\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        _doctor_skipping_the_session(["--context", str(path)], idle_graph, monkeypatch)
+    assert "--no-api-check" in capsys.readouterr().err
+
+
+def test_the_model_is_not_listed_among_the_languages():
+    run_parser = build_parser()._subparsers._group_actions[0].choices["run"]
+    languages = run_parser.format_help().split("languages:")[1].split("\n\n")[0]
+    assert "--their-lang" in languages
+    assert "--model" not in languages
+
+
+@pytest.mark.parametrize("flag", ["--their-lang", "--my-lang"])
+def test_doctor_will_not_skip_the_session_a_language_is_tested_with(
+    flag, idle_graph, monkeypatch, capsys
+):
+    """The languages reach nothing but the live session either.
+
+    `doctor --no-api-check --my-lang zz` printed "All checks passed." and the
+    bad code was found on `run`, after the call had been rerouted.
+    """
+    with pytest.raises(SystemExit):
+        _doctor_skipping_the_session([flag, "ru-RU"], idle_graph, monkeypatch)
+    assert flag in capsys.readouterr().err
+
+
+def test_the_refusal_says_which_flags_to_drop(idle_graph, tmp_path, monkeypatch, capsys):
+    """"Drop one or the other" read as: drop --model or drop --context.
+
+    Doing that earned the same refusal about the one that was left.
+    """
+    path = tmp_path / "standup.txt"
+    path.write_text("People: Ingrid.\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        _doctor_skipping_the_session(
+            ["--model", "gemini-4-live-translate", "--context", str(path)],
+            idle_graph,
+            monkeypatch,
+        )
+    err = capsys.readouterr().err
+    assert "drop --no-api-check, or drop --model and --context" in err

@@ -837,7 +837,11 @@ def _setup_with_a_recorded_factory(session_args, fake_ports, monkeypatch) -> dic
     monkeypatch.setenv("GEMINI_API_KEY", "not-a-real-key")
     monkeypatch.setattr("google.genai.Client", lambda **kwargs: object())
     monkeypatch.setattr(run_module, "build_factory", build_factory)
-    build_session(session_args, fake_ports, sessions=None).setup()
+    session = build_session(session_args, fake_ports, sessions=None)
+    try:
+        session.setup()
+    finally:
+        session.shutdown()  # setup() opened the transcript; nothing else closes it
     return built
 
 
@@ -913,3 +917,72 @@ def test_a_dead_direction_without_a_context_does_not_blame_one(
     said = _what_a_dead_direction_logs(session_args, fake_ports, caplog)
     assert "--context" not in said
     assert "--my-lang" in said
+
+
+def test_the_model_reaches_the_factory_that_opens_every_session(
+    session_args, fake_ports, monkeypatch
+):
+    session_args.model = "gemini-4-live-translate"
+    built = _setup_with_a_recorded_factory(session_args, fake_ports, monkeypatch)
+    assert built["model"] == "gemini-4-live-translate"
+
+
+def test_a_call_without_a_model_is_made_on_the_default(
+    session_args, fake_ports, monkeypatch
+):
+    """A caller that builds args by hand has no such attribute."""
+    from sidetap_live.live import MODEL
+
+    built = _setup_with_a_recorded_factory(session_args, fake_ports, monkeypatch)
+    assert built["model"] == MODEL
+
+
+def test_the_model_is_written_into_the_transcript_header(session_args, fake_ports):
+    import json
+
+    session_args.model = "gemini-4-live-translate"
+    session = build_session(session_args, fake_ports)
+    session.setup()
+    try:
+        first = json.loads(session.transcript.jsonl_path.read_text().splitlines()[0])
+    finally:
+        session.shutdown()  # setup() opened the transcript; nothing else closes it
+    assert first["meta"]["model"] == "gemini-4-live-translate"
+
+
+def test_the_log_says_which_model_the_call_was_made_on(session_args, fake_ports, caplog):
+    """The log sits beside the transcript and is what a bad call is diagnosed from."""
+    session_args.model = "gemini-4-live-translate"
+    session = build_session(session_args, fake_ports)
+    try:
+        with caplog.at_level(logging.INFO, logger="sidetap_live.run"):
+            session.setup()
+    finally:
+        session.shutdown()
+
+    assert any("gemini-4-live-translate" in r.getMessage() for r in caplog.records)
+
+
+def test_a_dead_direction_on_another_model_names_the_model_as_a_suspect(
+    session_args, fake_ports, caplog
+):
+    """Both directions open the same model, so one the key cannot use kills both."""
+    session_args.model = "gemini-4-live-translate"
+    said = _what_a_dead_direction_logs(session_args, fake_ports, caplog)
+    assert "--model" in said
+    assert "--my-lang" in said, "the language is still a suspect"
+
+
+def test_a_dead_direction_on_the_default_model_does_not_blame_the_model(
+    session_args, fake_ports, caplog
+):
+    """Set as argparse sets it: `args.model` is the default, never absent.
+
+    Left unset the test passed on `None` alone, and would have gone on
+    passing with the comparison against the default removed.
+    """
+    from sidetap_live.live import MODEL
+
+    session_args.model = MODEL
+    said = _what_a_dead_direction_logs(session_args, fake_ports, caplog)
+    assert "--model" not in said

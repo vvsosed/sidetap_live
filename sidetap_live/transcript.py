@@ -151,6 +151,7 @@ def _render(
     title: str,
     kinds: tuple[str, ...] = BOTH_STREAMS,
     mark_target: bool = True,
+    model: str = MODEL,
 ) -> str:
     """One rendering, filtered to the streams asked for.
 
@@ -158,7 +159,7 @@ def _render(
     the boundaries, so a target-only list would render as one paragraph.
     Grouping once also keeps the split files' blocks aligned.
     """
-    lines = [f"# {title} {session}", "", f"_engine: {ENGINE} ({MODEL})_", ""]
+    lines = [f"# {title} {session}", "", f"_engine: {ENGINE} ({model})_", ""]
     for t, direction, kind, text in _paragraphs(events):
         if kind not in kinds or not text:
             continue
@@ -169,15 +170,19 @@ def _render(
     return "\n".join(lines) + "\n"
 
 
-def render_markdown(session: str, events: list[TranscriptEvent]) -> str:
+def render_markdown(
+    session: str, events: list[TranscriptEvent], *, model: str = MODEL
+) -> str:
     """Chronological, both directions and both streams interleaved.
 
     Fragments are joined into paragraphs; the JSONL keeps them as they arrived.
     """
-    return _render(session, events, title="Interpretation transcript")
+    return _render(session, events, title="Interpretation transcript", model=model)
 
 
-def render_original(session: str, events: list[TranscriptEvent]) -> str:
+def render_original(
+    session: str, events: list[TranscriptEvent], *, model: str = MODEL
+) -> str:
     """What was actually said - both directions, so both languages.
 
     No arrow marker, which would say nothing here and break the alignment
@@ -185,24 +190,34 @@ def render_original(session: str, events: list[TranscriptEvent]) -> str:
     """
     return _render(
         session, events, title="Original transcript",
-        kinds=("source",), mark_target=False,
+        kinds=("source",), mark_target=False, model=model,
     )
 
 
-def render_translated(session: str, events: list[TranscriptEvent]) -> str:
+def render_translated(
+    session: str, events: list[TranscriptEvent], *, model: str = MODEL
+) -> str:
     """What each side heard - the IN translation in your language, the OUT
     translation in theirs."""
     return _render(
         session, events, title="Translated transcript",
-        kinds=("target",), mark_target=False,
+        kinds=("target",), mark_target=False, model=model,
     )
 
 
 class EventTranscript:
     def __init__(
-        self, outdir: Path, session: str | None = None, context: str | None = None
+        self,
+        outdir: Path,
+        session: str | None = None,
+        context: str | None = None,
+        model: str = MODEL,
     ):
         outdir.mkdir(parents=True, exist_ok=True)
+        # The model THIS call was made on, not the module's default: two
+        # models are compared by reading their transcripts side by side, and
+        # a call filed under the wrong one is worse than an unlabelled one.
+        self._model = model
         # Sub-second resolution: two runs in one second must not share a file.
         self.session = session or datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.jsonl_path = outdir / f"{self.session}.jsonl"
@@ -219,7 +234,7 @@ class EventTranscript:
             {
                 "meta": {
                     "engine": ENGINE,
-                    "model": MODEL,
+                    "model": model,
                     "session": self.session,
                     "started": datetime.now(UTC).isoformat(),
                     # The --context text, or null. Always present: whether
@@ -273,12 +288,15 @@ class EventTranscript:
             self._jsonl.close()
             # Interleaved first: it is the primary record.
             self._write_atomic(
-                self.md_path, render_markdown(self.session, self._events)
+                self.md_path,
+                render_markdown(self.session, self._events, model=self._model),
             )
             self._write_atomic(
-                self.original_path, render_original(self.session, self._events)
+                self.original_path,
+                render_original(self.session, self._events, model=self._model),
             )
             self._write_atomic(
-                self.translated_path, render_translated(self.session, self._events)
+                self.translated_path,
+                render_translated(self.session, self._events, model=self._model),
             )
         return self.md_path

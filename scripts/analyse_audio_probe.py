@@ -42,12 +42,21 @@ import json
 import sys
 from collections import Counter
 
+# Production's own, not a copy: this is the threshold the drain acts on, and
+# the row a reader comes here for. playout.py imports nothing third-party.
+from sidetap_live.playout import DRAIN_PEAK
+
 # Seconds since the last output transcription within which the model is taken
 # to be speaking. Generous: the transcription lags the audio it describes, so
 # a tight window would label real speech as idle and poison the comparison.
 SPEAKING_WINDOW_S = 1.5
 
-CANDIDATE_THRESHOLDS = (300, 500, 800, 1078, 1500, 2000, 3000, 5000)
+# 1 is exact digital silence and DRAIN_PEAK is what the drain calls quiet.
+# The table began at 300, from when the question was where to put a threshold;
+# it could not say what the threshold in use does. The two rows also tell a
+# model that pauses in exact zeros from one whose pauses are a faint floor,
+# which is the difference experiment 8 found between two models.
+CANDIDATE_THRESHOLDS = (1, DRAIN_PEAK, 300, 500, 800, 1078, 1500, 2000, 3000, 5000)
 
 
 def load(path):
@@ -134,16 +143,18 @@ def report(entries, direction):
             print(f"    {label:10} " + " ".join(f"{pcts[p]:>7}" for p in sorted(pcts)))
 
     print("\n  what a frame-energy drain could actually remove")
-    print(f"    {'thresh':>7} {'idle<thr':>9} {'speech<thr':>11} "
+    print(f"    {'thresh':>7} {'all<thr':>8} {'idle<thr':>9} {'speech<thr':>11} "
           f"{'drainable':>10} {'of which speech':>16}")
     for threshold in CANDIDATE_THRESHOLDS:
+        all_below = sum(1 for p, _ in sequence if p < threshold) / max(total, 1)
         idle_below = sum(1 for p in idle if p < threshold) / max(len(idle), 1)
         speech_below = sum(1 for p in speaking if p < threshold) / max(len(speaking), 1)
         removable, speech_lost = drainable(sequence, threshold)
         share = removable / max(total, 1)
         bad = speech_lost / max(removable, 1)
-        print(f"    {threshold:>7} {idle_below*100:>8.1f}% {speech_below*100:>10.1f}% "
-              f"{share*100:>9.1f}% {bad*100:>15.1f}%")
+        print(f"    {threshold:>7} {all_below*100:>7.1f}% {idle_below*100:>8.1f}% "
+              f"{speech_below*100:>10.1f}% {share*100:>9.1f}% {bad*100:>15.1f}%")
+    print(f"    1 = exact digital silence; {DRAIN_PEAK} = DRAIN_PEAK, what the drain acts on.")
     print("    drainable = share of ALL frames sitting in a run of >=200ms below the")
     print("    threshold, measured across chunk boundaries. 'of which speech' is how")
     print("    much of that was really speech - the cost of acting at that threshold.")

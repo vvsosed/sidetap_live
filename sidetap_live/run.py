@@ -12,7 +12,7 @@ from .adapters import PwCatSink, PwLoopbackFactory, WpctlVolumeControl
 from .capture import CaptureConfig, CaptureError, PipeWireCapture
 from .cost import Rates
 from .interpreter import DirectionInterpreter, InterpreterConfig
-from .live import build_factory
+from .live import MODEL, build_factory
 from .metrics import Health, Metrics
 from .playout import DuckControl, Playout, earcon
 from .ports import LinkResult
@@ -157,8 +157,15 @@ class Session:
                 "translation context: %d characters, sent to both directions", len(context)
             )
 
+        # The model both directions open, on every open: a rotation's
+        # replacement and a reconnect are built by the same factory. getattr
+        # for the same reason as `context`. Logged whether or not it is the
+        # default, so a call's log always says what produced it.
+        model = getattr(args, "model", None) or MODEL
+        log.info("model: %s", model)
+
         self.transcript = EventTranscript(
-            args.out, session=self._session_name, context=context
+            args.out, session=self._session_name, context=context, model=model
         )
         # Shared by both interpreters: one estimate for the whole call.
         self.rates = Rates()
@@ -167,7 +174,7 @@ class Session:
             from google import genai
 
             self._sessions = build_factory(
-                genai.Client(api_key=api_key), instruction=context
+                genai.Client(api_key=api_key), model=model, instruction=context
             )
 
         # One detector per track: webrtcvad adapts to the noise floor, and a
@@ -308,7 +315,15 @@ class Session:
         # --context is the second user-supplied thing in the setup message and
         # goes to BOTH directions, so it is named whenever one was given: a
         # bare `1007 invalid argument` does not say which of the two it means.
+        # --model is the third, and the only one a key can simply not
+        # have: named only when it is not the default every call so far ran on.
         suspects = "--%s-lang" % ("my" if direction is Direction.IN else "their")
+        model = getattr(self._args, "model", None)
+        if model and model != MODEL:
+            suspects += (
+                f" and --model (`doctor --model {model}` tests it; both "
+                "directions dying at once points at it)"
+            )
         if getattr(self._args, "context", None):
             suspects += (
                 " and the --context file (`doctor --context FILE` tests it; "

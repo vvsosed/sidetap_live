@@ -19,6 +19,7 @@ from .adapters import (
 )
 from .capture import CaptureError
 from .graph import PLAYBACK_STREAM, SINK, SOURCE, PwGraph
+from .live import MODEL
 from .ports import Clock, GraphSource, Linker, ProcessLauncher
 from .types import (
     IDLE_SUSPEND_S,
@@ -52,7 +53,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--repair", action="store_true", help="restore the audio graph after a crash"
     )
     doctor.add_argument(
-        "--no-api-check", action="store_true", help="skip opening a live session"
+        "--no-api-check",
+        action="store_true",
+        help="skip opening a live session. Not with --model, --context or "
+        "a language: the live session is the only check that tests them",
     )
     # The live-session probe opens one session per language named; without
     # them it probes "en" only, which proves the key and not the languages.
@@ -71,6 +75,16 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="open the live session with this --context file, to find out "
         "before a call whether the server accepts it",
+    )
+    # The third user-supplied thing in the setup message, and the one a key
+    # can simply not have: a new model rolls out per account.
+    doctor.add_argument(
+        "--model",
+        type=model_name,
+        default=MODEL,
+        metavar="NAME",
+        help="open the live session on this model, to find out before a "
+        "call whether your key can use it (default: %(default)s)",
     )
     doctor.add_argument("-v", "--verbose", action="store_true")
 
@@ -117,6 +131,18 @@ def build_parser() -> argparse.ArgumentParser:
         "what is true of both. A glossary was measured to be obeyed for "
         "most terms, not all (docs/experiments/07-chunk-size.md); whether "
         "naming a word helps the model HEAR it has not been measured.",
+    )
+    # A group of its own: `--help` listed it under "languages".
+    run.add_argument_group("model").add_argument(
+        "--model",
+        type=model_name,
+        default=MODEL,
+        metavar="NAME",
+        help="the live-translate model both directions open (default: "
+        "%(default)s). For trying a successor: every threshold and timing "
+        "in this program was measured on the default, and the cost estimate "
+        "assumes its rates. `doctor --model NAME` checks first that your "
+        "key can use it.",
     )
 
     out = run.add_argument_group("output")
@@ -303,6 +329,25 @@ def target_latency(value: str) -> float:
     return seconds
 
 
+def model_name(value: str) -> str:
+    """A model id as the API takes it, e.g. gemini-4-live-translate.
+
+    Only emptiness is refused here. Whether the name exists, and whether
+    this key may use it, is the server's to say - `doctor --model` asks it -
+    but an empty one is known to be wrong now, and on `run` the server's
+    refusal arrives after the call has been rerouted.
+
+    A leading `models/` is dropped. The API's own listings print the id that
+    way and the SDK takes either form, but the name is also COMPARED with the
+    default - to decide whether to name --model as a suspect - and written
+    into the transcript header, where one model must not go by two names.
+    """
+    name = value.strip().removeprefix("models/").strip()
+    if not name:
+        raise argparse.ArgumentTypeError("--model must not be empty")
+    return name
+
+
 def context_file(value: str) -> str:
     """The TEXT of the file --context names, not its path.
 
@@ -436,10 +481,12 @@ def _doctor(args, graph: GraphSource, launcher, linker, clock) -> int:
                 check_live_session(
                     build_factory(
                         genai.Client(api_key=os.environ["GEMINI_API_KEY"]),
+                        model=args.model,
                         instruction=args.context,
                     ),
                     languages=languages,
                     with_context=args.context is not None,
+                    model=args.model,
                 )
             )
         finally:
@@ -475,6 +522,34 @@ def main(
                 f"--lag-cap ({effective_cap:g}) must be greater than "
                 f"--target-latency ({effective_target:g}); otherwise the cap "
                 "fires first and reports discarded padding as lost audio"
+            )
+
+    # Cross-flag too. --model, --context and the languages reach nothing
+    # but the live session, so skipping it printed "All checks passed." about
+    # a model that was never opened, a file that was never sent and a
+    # language code nobody asked the server about.
+    if args.cmd == "doctor" and args.no_api_check:
+        untested = [
+            flag
+            for flag, given in (
+                ("--model", args.model != MODEL),
+                ("--context", args.context is not None),
+                ("--their-lang", args.their_lang is not None),
+                ("--my-lang", args.my_lang is not None),
+            )
+            if given
+        ]
+        if untested:
+            # Named twice, and never "one or the other": with two flags
+            # given that read as a choice between THEM.
+            named = (
+                untested[0]
+                if len(untested) == 1
+                else f"{', '.join(untested[:-1])} and {untested[-1]}"
+            )
+            parser.error(
+                f"--no-api-check skips the live session, the only check that "
+                f"tests {named}; drop --no-api-check, or drop {named}"
             )
 
     level = logging.DEBUG if getattr(args, "verbose", False) else logging.INFO
