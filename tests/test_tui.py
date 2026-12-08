@@ -497,6 +497,65 @@ def test_the_hold_is_named_only_on_a_suspended_direction():
     assert format_state(SessionState.RUNNING, "bypass") == "running"
 
 
+def test_a_direction_translating_without_sound_says_so():
+    """Under bypass the incoming session runs and its audio is thrown away."""
+    assert format_state(SessionState.RUNNING, text_only=True) == "running (text only)"
+    assert format_state(SessionState.OVERLAPPING, text_only=True) == "overlapping (text only)"
+    # Nothing is being translated, for the eye or the ear.
+    assert format_state(SessionState.SUSPENDED, text_only=True) == "suspended"
+
+
+@pytest.mark.asyncio
+async def test_bypass_shows_the_incoming_direction_as_text_only():
+    """And only that one: OUT is still closed by bypass, and says so."""
+    from textual.widgets import Static
+
+    metrics = Metrics()
+    metrics.set_session_state(Direction.IN, SessionState.RUNNING)
+    metrics.set_session_state(Direction.OUT, SessionState.SUSPENDED)
+    metrics.set_bypassed(True)
+    metrics.set_text_only(Direction.IN, True)
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        line_in = str(app.query_one("#stats-in", Static).content)
+        line_out = str(app.query_one("#stats-out", Static).content)
+        assert "running (text only)" in line_in, line_in
+        assert "suspended (bypass)" in line_out, line_out
+
+
+@pytest.mark.asyncio
+async def test_a_muted_direction_that_stays_open_says_text_only():
+    """--no-idle-suspend: mute discards the audio and closes nothing."""
+    from textual.widgets import Static
+
+    metrics = Metrics()
+    metrics.set_session_state(Direction.OUT, SessionState.RUNNING)
+    metrics.set_muted_out(True)
+    metrics.set_text_only(Direction.OUT, True)
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        line_out = str(app.query_one("#stats-out", Static).content)
+        assert "running (text only)" in line_out, line_out
+
+
+@pytest.mark.asyncio
+async def test_an_idle_direction_under_bypass_is_not_blamed_on_bypass():
+    """Kept open through bypass, it is suspended only because nobody spoke."""
+    from textual.widgets import Static
+
+    metrics = Metrics()
+    metrics.set_session_state(Direction.IN, SessionState.SUSPENDED)
+    metrics.set_bypassed(True)
+    metrics.set_text_only(Direction.IN, True)
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        line_in = str(app.query_one("#stats-in", Static).content)
+        assert "suspended" in line_in and "(bypass)" not in line_in, line_in
+
+
 @pytest.mark.asyncio
 async def test_a_direction_suspended_by_bypass_says_so():
     """Bypass closes both directions after SUPPRESSED_SUSPEND_S by design, and

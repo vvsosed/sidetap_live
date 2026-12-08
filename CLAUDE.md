@@ -26,7 +26,7 @@ interpreter, which is answerable without a baseline.
 
 `sidetap_live/` is the application; see **Architecture** below.
 
-`tests/` holds **554 tests that run with no audio hardware, no network and no
+`tests/` holds **571 tests that run with no audio hardware, no network and no
 credentials** — every subprocess, socket and clock sits behind a `Protocol` in
 `ports.py`, with a real implementation in `adapters.py` and a fake in
 `tests/conftest.py`. Verify that property still holds with:
@@ -88,7 +88,7 @@ pw-cli --version                   # needs >= 0.3.60
 pw-dump | head                     # graph as JSON
 wpctl status                       # sinks/sources, incl. this program's nodes
 
-uv run pytest -q                                    # 554 tests, no audio/network/creds
+uv run pytest -q                                    # 571 tests, no audio/network/creds
 uvx ruff check .                                    # lint; CI runs this too
 uv run sidetap-live devices                         # run this MID-CALL, not before
 uv run sidetap-live doctor                          # environment checks
@@ -238,7 +238,7 @@ preference and these are not.
   with nothing on screen explaining why.
 - **Third-party imports are lazy**, inside the function bodies that need them —
   `google.genai` in `live.py`, `cli.py` and `run.py`; `webrtcvad` in
-  `activity.py`. This is what lets 554 tests import the package with no
+  `activity.py`. This is what lets 571 tests import the package with no
   credentials configured at all.
 - **Every state transition happens on the pump thread; the receive thread only
   records.** `Closed` sets a flag, a handle is stored — and the pump acts on
@@ -420,7 +420,40 @@ preference and these are not.
   2026-10-15 report of translation stopping after bypass, which the
   2026-10-16 probe showed was `SUPPRESSED_SUSPEND_S` doing its job: twelve
   bypasses, every suspend 30.0 s after `bypass engaged`, longest write block
-  0.14 s, no duck failure. The pane now says `suspended (bypass)`.
+  0.14 s, no duck failure. The pane was made to say `suspended (bypass)`;
+  since then IN is not suspended by bypass at all - see the next invariant.
+- **Bypass suppresses IN's playout and leaves IN's session alone.**
+  Suppressing a playout and closing its session are two decisions. Bypass
+  means hear the original; the translation is still read, in the pane and
+  afterwards in the transcript. `_apply_suppression_locked` used to tell both
+  interpreters that nobody was listening, so IN closed `SUPPRESSED_SUSPEND_S`
+  into every bypass and, because an unwanted direction is never woken,
+  stayed closed until release whoever spoke. That was reported as a fault on
+  2026-10-15, explained then as the suspend doing its job, and worked around
+  on 2026-12-08 by raising the constant for one call: 641 s of bypass with
+  the session open, no alarm, the duck open throughout and an empty queue.
+  So IN's interpreter is told nothing **when bypass engages**. It runs as
+  it does with no bypass at all, idle suspend and wake on speech included
+  (without `webrtcvad` there is no idle suspend, so nothing closes it), and
+  the pane says `running (text only)`. **On release it is told it is wanted
+  again**, with no "unwanted" before it. For a session that kept running
+  that costs an emptied pre-roll and nothing else; for one that
+  idle-suspended during the bypass it opens at once, so the silent start is
+  spent while the user waits for the next sentence. The first build told it
+  nothing on either edge, and a review caught that the first reply after a
+  release then paid the cold start the old code had hidden. It is
+  billed for as long as it is open, pauses included: about 3.7 cents a
+  minute until `IDLE_SUSPEND_S` of silence. `--no-translate-in-bypass`
+  closes it as before. **OUT is unchanged**: under bypass your microphone is
+  linked straight through, so nobody hears what OUT produces, and that is
+  the 2026-10-09 bill. The price is the transcript: your own words stop
+  being recorded 30 s into a bypass, and theirs do not.
+  Two things beside it. Suppression is decided from `_bypass_wanted`, never
+  `_bypassed`: the second is what shutdown must clean up and stays True
+  after a release whose unlink raised, and read as "bypass is on" it let `m`
+  silence IN with neither key lit. And `text_only` in the metrics means the
+  audio is discarded and nothing is going to close the session for it: IN
+  under bypass, and any direction under `--no-idle-suspend`.
 - **A direction that cannot keep a session says why on screen, not only in the
   log.** Under the TUI logging goes to a file nobody is watching, so the
   server's own message — which names the cause and sometimes carries the URL
@@ -613,6 +646,7 @@ let either program's `doctor --repair` tear down the other's live duck.
   past 45 seconds, and it keys on **input** silence, so it never fires while
   you are muted and still talking: a ~30 min mute on 2026-10-09 bought
   2,129 s of OUT audio discarded on arrival, about **$1.12**.
-  `SUPPRESSED_SUSPEND_S` closes a direction nobody is listening to, after a
+  `SUPPRESSED_SUSPEND_S` closes a direction nobody is listening to (OUT
+  under bypass or mute; IN under bypass is still read, and stays open), after a
   grace period so a short bypass does not churn a session that emits nothing
   for its first ~3 s.

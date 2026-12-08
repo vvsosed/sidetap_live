@@ -64,6 +64,10 @@ class DirectionState:
     duck_failing: bool = False
 
     session_state: SessionState = SessionState.SUSPENDED
+    # The session runs and its audio is discarded on purpose: bypass, on the
+    # incoming direction. The pane has to say so, or `running` with no sound
+    # beside a lit key reads as a fault.
+    text_only: bool = False
     rotations: int = 0
     forced_rotations: int = 0
     replayed_s: float = 0.0
@@ -141,6 +145,10 @@ class Metrics:
     def set_session_state(self, direction: Direction, state: SessionState) -> None:
         with self._lock:
             self._states[direction].session_state = state
+
+    def set_text_only(self, direction: Direction, value: bool) -> None:
+        with self._lock:
+            self._states[direction].text_only = value
 
     def set_output_ratio(self, direction: Direction, ratio: float | None) -> None:
         """How much output audio arrived per second of wall clock.

@@ -1498,3 +1498,37 @@ def test_the_probe_records_the_playout_side_once_a_second(tmp_path):
     assert set(playout[0]) >= {"w", "d", "backlog", "written", "duck", "blocked",
                                "duck_tr", "duck_fail"}
     assert playout[0]["d"] == "in"
+
+
+def test_a_release_wakes_a_direction_that_fell_idle_without_ever_being_held():
+    """Bypass keeps IN translating, so IN is never told nobody is listening.
+
+    It can still idle-suspend during the bypass, when they say nothing for
+    IDLE_SUSPEND_S. The release is told to it all the same, and has to open
+    it as it does for a direction that was held: the user has just asked for
+    the translation back, and the silent start belongs inside their wait for
+    the next sentence, not on top of it.
+    """
+    interpreter, sessions, _, clock = build()
+    interpreter.feed(block(SPEECH))
+    clock.advance(IDLE_SUSPEND_S + 1)
+    interpreter.feed(block(SILENCE))
+    assert interpreter.state is SessionState.SUSPENDED
+    opened = len(sessions.sessions)
+
+    interpreter.set_output_wanted(True)          # with no False before it
+    interpreter.feed(block(SILENCE))             # NOT speech
+
+    assert len(sessions.sessions) == opened + 1, "waited for speech to reopen"
+
+
+def test_a_release_leaves_a_running_direction_running():
+    """The usual case under bypass: it never stopped, so nothing is reopened."""
+    interpreter, sessions, _, _ = build()
+    interpreter.feed(block(SPEECH))
+
+    interpreter.set_output_wanted(True)
+    interpreter.feed(block(SPEECH))
+
+    assert interpreter.state is SessionState.RUNNING
+    assert len(sessions.sessions) == 1 and not sessions.sessions[0].closed

@@ -93,7 +93,17 @@ class Session:
         # shutdown(), and the TUI can call set_bypass while shutdown is tearing
         # the same links down.
         self._lifecycle_lock = threading.RLock()
+        # Two flags, because they stop meaning the same thing exactly when
+        # it matters. _bypass_wanted is what the user asked for, and is all
+        # that decides suppression. _bypassed is what shutdown must clean up:
+        # it stays True after a release whose unlink raised, while a link may
+        # remain. Read as "bypass is on", that left `m` silencing the
+        # incoming direction with neither key lit.
+        self._bypass_wanted = False
         self._bypassed = False
+        # Whether bypass leaves the incoming session translating, for the
+        # pane and the transcript. See _apply_suppression_locked.
+        self._translate_in_bypass = getattr(args, "translate_in_bypass", True)
         # Tracked here, not read off the OUT playout, because bypass
         # suppresses the same playout and the two must not be confused.
         self._muted_out = False
@@ -386,7 +396,9 @@ class Session:
 
         Un-duck, link the real microphone through, and suppress playout on
         both directions so translated speech does not talk over the raw
-        conversation. The interpreters keep running for the transcript.
+        conversation. The incoming interpreter keeps running, for the pane
+        and the transcript; the outgoing one is closed after
+        SUPPRESSED_SUSPEND_S. See _apply_suppression_locked.
         """
         with self._lifecycle_lock:
             # At INFO, beside routing and rotation. Both hotkeys rewire the
@@ -397,7 +409,8 @@ class Session:
             self._set_bypass_locked(value)
 
     def _set_bypass_locked(self, value: bool) -> None:
-        self._apply_suppression_locked(value)
+        self._bypass_wanted = value
+        self._apply_suppression_locked()
         if value:
             # Directly, not via tick(): a playout whose sink died may never
             # tick again, and bypass must still open the duck.
@@ -429,23 +442,55 @@ class Session:
             log.info("mute out %s", "engaged" if value else "released")
             self._muted_out = value
             self.metrics.set_muted_out(value)
-            self._apply_suppression_locked(self._bypassed)
+            self._apply_suppression_locked()
 
-    def _apply_suppression_locked(self, bypassed: bool) -> None:
+    def _apply_suppression_locked(self) -> None:
         """OUT is suppressed if EITHER control says so; IN only by bypass.
 
-        Takes `bypassed` as an argument because _set_bypass_locked updates
-        self._bypassed after calling this. Acts only on a change:
-        set_suppressed() flushes, cutting the utterance in progress short.
+        From _bypass_wanted, never _bypassed: see where the two are set.
+        Acts only on a change: set_suppressed() flushes, cutting the
+        utterance in progress short.
+
+        Suppressing a playout and closing its session are two decisions, and
+        for IN under bypass only the first is taken. Bypass means hear the
+        original; the translation is still read, in the pane and afterwards
+        in the transcript. Told that nobody was listening, IN was closed
+        SUPPRESSED_SUSPEND_S into every bypass and not reopened until
+        release, whoever spoke: reported as a fault on 2026-10-15, and worked
+        around on 2026-12-08 by editing the constant for the call. So IN's
+        interpreter is told nothing when bypass engages. It runs as it does
+        with no bypass at all, idle suspend and wake on speech included, and
+        is billed for it: about 3.7 cents a minute for as long as it is open,
+        pauses included, which is until IDLE_SUSPEND_S of silence. Without
+        webrtcvad there is no idle suspend, so nothing closes it at all.
+        --no-translate-in-bypass closes it as before.
+
+        On release it IS told, that it is wanted again. For a session that
+        kept running that changes nothing worth having. For one that
+        idle-suspended during the bypass it opens at once, so the silent
+        start is spent while the user waits for the next sentence and not on
+        top of it; the first build left it to wake on their next word.
+
+        `text_only` is for the pane: the audio is being discarded and nothing
+        is going to close the session for it. That is IN under bypass, and
+        any direction at all under --no-idle-suspend.
         """
+        idle_suspend = getattr(self._args, "idle_suspend", True)
         for direction, want in (
-            (Direction.IN, bypassed),
-            (Direction.OUT, bypassed or self._muted_out),
+            (Direction.IN, self._bypass_wanted),
+            (Direction.OUT, self._bypass_wanted or self._muted_out),
         ):
             playout = self.playouts[direction]
             if playout.suppressed == want:
                 continue
             playout.set_suppressed(want)
+            kept = direction is Direction.IN and self._translate_in_bypass
+            self.metrics.set_text_only(direction, want and (kept or not idle_suspend))
+            if kept:
+                interpreter = self.interpreters.get(direction)
+                if not want and interpreter is not None:
+                    interpreter.set_output_wanted(True)
+                continue
             # Suppression alone throws the audio away after paying for it:
             # the session stays open and the model keeps translating. A
             # ~30 min mute on 2026-10-09 bought 2,129 s of OUT audio nobody

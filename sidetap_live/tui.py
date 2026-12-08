@@ -61,10 +61,16 @@ def format_rotations(total: int, forced: int) -> str:
     return f"{total}" if forced == 0 else f"{total} ({forced} forced)"
 
 
-def format_state(state: SessionState, held_by: str | None = None) -> str:
+def format_state(
+    state: SessionState, held_by: str | None = None, *, text_only: bool = False
+) -> str:
     # A bare "suspended" beside a lit key was reported as a fault twice.
-    if state is SessionState.SUSPENDED and held_by:
-        return f"{state.value} ({held_by})"
+    if state is SessionState.SUSPENDED:
+        return f"{state.value} ({held_by})" if held_by else state.value
+    # The other way round: translating, with the audio discarded on purpose.
+    # A bare "running" beside a lit key and no sound would be the third.
+    if text_only:
+        return f"{state.value} (text only)"
     return state.value
 
 
@@ -238,13 +244,17 @@ class SidetapLiveApp(App):
             else:
                 alarm = ""
             held_by = None
-            if snapshot.bypassed:
+            # A control does not hold a direction that stays open through
+            # it, so suspended there means what it means on any other day.
+            if state.text_only:
+                pass
+            elif snapshot.bypassed:
                 held_by = "bypass"
             elif direction is Direction.OUT and snapshot.muted_out:
                 held_by = "mute"
             self.query_one(f"#stats-{suffix}", Static).update(
                 f"session {health_marker(state.session)} "
-                f"{format_state(state.session_state, held_by)}   "
+                f"{format_state(state.session_state, held_by, text_only=state.text_only)}   "
                 f"backlog {format_lag(state.backlog_s)}   "
                 f"offset {format_lag(state.offset_s)}   "
                 f"rot {format_rotations(state.rotations, state.forced_rotations)}   "

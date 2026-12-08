@@ -149,6 +149,7 @@ uv run sidetap-live run \
 | `--duck-level` | how loud their original stays under the translation. `0.0` (default) replaces it; `0.2` is interpreter-booth mode |
 | `--no-echo-out` | when you already speak their language, send nothing rather than synthesised audio |
 | `--no-idle-suspend` | keep the session open through long silences, and through a bypass or mute (bills continuously — about $2.21 an hour per direction) |
+| `--no-translate-in-bypass` | close the incoming session 30 s into a bypass and reopen it on release (with `--no-idle-suspend` nothing is closed, whatever this says). By default bypass goes on translating what they say, as text in the pane and the transcript, and is billed for it: about $0.04 a minute until they have been silent for 45 s |
 | `--lag-cap` | seconds of un-spoken translation before dropping the oldest at a pause. A safety valve that may cut speech, so reaching it is a loss; playout drains non-speech at 1 s to keep it out of reach. Must be greater than 0 — at or below, every submitted chunk is over the cap and the translation is dropped to the first pause continuously |
 | `--target-latency` | queue depth above which the model's keep-alive padding is discarded (default 1.0). Queue depth is the delay you hear. Lower it for a shorter delay; raise it if pauses between sentences sound clipped. Must be below `--lag-cap` |
 | `--probe-audio` | diagnostic: record every output chunk's per-frame energy to `<session>.audio-probe.jsonl`, with the model's own signal for when it is speaking. Analyse with `scripts/analyse_audio_probe.py`. Energies and timings only, no audio or text |
@@ -319,9 +320,26 @@ conversation it was meant to replace:
 1. The duck opens and stays open: you hear the remote party's own voice.
 2. Your real microphone is linked straight into the virtual mic: they hear
    your own voice, untranslated.
-3. Playout on both directions is suppressed, and after 30 s the sessions
-   close: the pane reads `suspended (bypass)`, or `suspended (mute)` under
-   `m`, until you release it.
+3. Playout on both directions is suppressed: no translated speech is heard
+   on either side.
+
+**What they say is still translated while bypassed, as text.** The incoming
+pane reads `running (text only)` and goes on scrolling, their side of the
+transcript has no hole in it, and releasing bypass resumes the translated
+voice at once: the session is still running, or, if they had said nothing
+for 45 s, it is opened the moment you release, so its silent start is over
+before they speak. That session
+is billed like any other: about $0.04 a minute for as long as it is open,
+pauses included, which is until they have been silent for 45 s. Without
+`webrtcvad` nothing detects that silence, so it stays open for the whole
+bypass. `--no-translate-in-bypass` closes it 30 s into a bypass instead.
+
+The outgoing session is closed after 30 s either way, because under bypass
+nobody hears what it produces: its pane reads `suspended (bypass)`, or
+`suspended (mute)` under `m`, until you release it. **Your own words
+therefore drop out of the transcript 30 s into a bypass**; theirs do not.
+With `--no-idle-suspend` nothing is closed at all, and every direction whose
+audio is being discarded reads `running (text only)`.
 
 `m` (mute) stops sending your translated voice without leaving the call.
 Pressed while bypassed it changes what you come back to, not what bypass is
@@ -392,9 +410,11 @@ session but not of ordinary gaps.
 It keys on **input** silence, so it never fires while you are muted and still
 talking: a ~30 minute mute on 2026-10-09 bought 2,129 s of OUT audio that was
 discarded on arrival, about **$1.12**. So `--idle-suspend` governs two timers
-rather than one — 45 seconds of input silence, and 30 seconds of bypass or
-mute, the second with a grace period so a short bypass does not churn a
-session that emits nothing for its first ~3 s. A measured figure for a whole
+rather than one — 45 seconds of input silence, and 30 seconds of mute or of
+a bypass that holds the direction, the second with a grace period so a short
+bypass does not churn a session that emits nothing for its first ~3 s. Bypass
+holds the outgoing direction and not the incoming one, which goes on
+translating for the pane and the transcript. A measured figure for a whole
 real two-way call has not been taken.
 
 ## Known limitations
@@ -428,7 +448,7 @@ Real, current limitations — not aspirational TODOs.
   ru↔en Teams calls, and three of this program's worst bugs passed every
   offline test and showed up only on one. What those calls did not cover is
   `docs/manual-smoke.md`, worked through as a checklist: fifteen items, every
-  one of them something the 554 automated tests structurally cannot reach, and
+  one of them something the 571 automated tests structurally cannot reach, and
   a list at its end of changes no run has exercised yet.
 
 ## More detail
