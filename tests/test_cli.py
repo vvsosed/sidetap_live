@@ -682,3 +682,15 @@ def test_the_refusal_says_which_flags_to_drop(idle_graph, tmp_path, monkeypatch,
         )
     err = capsys.readouterr().err
     assert "drop --no-api-check, or drop --model and --context" in err
+
+
+def test_bypass_keeps_translating_unless_told_otherwise():
+    """On by default: the 30 s stop was reported as a fault more than once."""
+    assert parse().translate_in_bypass is True
+    assert parse("--no-translate-in-bypass").translate_in_bypass is False
+
+
+def test_the_help_says_what_translating_through_bypass_costs():
+    run_parser = build_parser()._subparsers._group_actions[0].choices["run"]
+    action = next(a for a in run_parser._actions if a.dest == "translate_in_bypass")
+    assert "text" in action.help and "$" in action.help

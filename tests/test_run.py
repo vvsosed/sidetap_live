@@ -758,11 +758,154 @@ def test_mute_tells_only_the_out_interpreter_that_nobody_is_listening(
         session.shutdown()
 
 
-def test_bypass_tells_both_interpreters_that_nobody_is_listening(
+def test_bypass_leaves_the_incoming_session_translating(session_args, fake_ports):
+    """Bypass means hear the original. It does not mean stop reading along.
+
+    It told both interpreters nobody was listening, so the incoming session
+    was closed 30 s into every bypass and stayed closed until release, with
+    the pane and the transcript stopped mid-meeting. That was reported as a
+    fault on 2026-10-15 and worked around on 2026-12-08 by editing
+    SUPPRESSED_SUSPEND_S for the call. The incoming AUDIO is still thrown
+    away, or the translation would talk over the voice bypass is for.
+    """
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    session.setup()
+    try:
+        session.set_bypass(True)
+        assert session.interpreters[Direction.IN]._unwanted_since is None
+        assert session.playouts[Direction.IN].suppressed is True
+        # OUT is different: your microphone is linked straight through, so
+        # nobody hears what it produces. That is the 2026-10-09 bill.
+        assert session.interpreters[Direction.OUT]._unwanted_since is not None
+
+        session.set_bypass(False)
+        assert session.playouts[Direction.IN].suppressed is False
+        assert all(session.interpreters[d]._unwanted_since is None for d in Direction)
+    finally:
+        session.shutdown()
+
+
+def test_releasing_bypass_tells_the_incoming_direction_it_is_wanted_again(
     session_args, fake_ports
 ):
-    """Bypass suppresses both playouts, so both sessions are billing for
-    audio discarded on arrival."""
+    """Told nothing when bypass engages, and told it is wanted on release.
+
+    The first is what keeps it translating. The second is for the one case
+    where it stopped anyway: they were silent for IDLE_SUSPEND_S during the
+    bypass. Left to wake on their next word, the first reply after a release
+    paid a fresh session's silent start, which the release used to hide by
+    opening at once. This shipped the other way round for an hour and a
+    review caught it.
+    """
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    session.setup()
+    try:
+        incoming = session.interpreters[Direction.IN]
+        session.set_bypass(True)
+        assert incoming._unwanted_since is None
+        assert incoming._release_pending is False
+
+        session.set_bypass(False)
+        assert incoming._release_pending is True
+        assert incoming._unwanted_since is None
+        assert session.interpreters[Direction.OUT]._release_pending is True
+    finally:
+        session.shutdown()
+
+
+def test_a_release_that_could_not_unlink_does_not_leave_bypass_half_on(
+    session_args, fake_ports
+):
+    """What must be cleaned up is not what the user asked for.
+
+    `_bypassed` stays True while a link may remain, so shutdown still unlinks
+    it. set_mute_out read the same flag as "bypass is on". After a release
+    whose unlink raised, `m` silenced the incoming direction with neither key
+    lit, and a second `m` left both directions silent until `b` was pressed
+    twice.
+    """
+    state = {"armed": False}
+
+    class WillNotUnlink(FakeLinker):
+        def unlink(self, src_port, dst_port):
+            if state["armed"]:
+                raise OSError("pw-link vanished")
+            return super().unlink(src_port, dst_port)
+
+    session = build_session(
+        session_args, fake_ports, sessions=FakeSessionFactory(), linker=WillNotUnlink()
+    )
+    session.setup()
+    try:
+        session.set_bypass(True)
+        assert session._real_mic_links, "this test proves nothing unless a link was made"
+        state["armed"] = True
+        with pytest.raises(OSError):
+            session.set_bypass(False)
+        state["armed"] = False
+        assert session._bypassed is True, "shutdown must still know to unlink"
+
+        session.set_mute_out(True)
+        assert session.playouts[Direction.IN].suppressed is False
+        assert session.metrics.snapshot().directions[Direction.IN].text_only is False
+
+        session.set_mute_out(False)
+        assert session.playouts[Direction.OUT].suppressed is False
+    finally:
+        session.shutdown()
+
+
+def test_a_direction_nothing_will_close_is_text_only_whatever_the_flag(
+    session_args, fake_ports
+):
+    """--no-idle-suspend closes nothing, so --no-translate-in-bypass cannot.
+
+    The pane read a bare `running` for the whole bypass: no sound, a lit key,
+    and text still scrolling, which is the report `(text only)` exists for.
+    """
+    session_args.translate_in_bypass = False
+    session_args.idle_suspend = False
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    session.setup()
+    try:
+        session.set_bypass(True)
+        states = session.metrics.snapshot().directions
+        assert states[Direction.IN].text_only is True
+        assert states[Direction.OUT].text_only is True
+    finally:
+        session.shutdown()
+
+
+def test_a_muted_direction_that_stays_open_is_text_only(session_args, fake_ports):
+    session_args.idle_suspend = False
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    session.setup()
+    try:
+        session.set_mute_out(True)
+        states = session.metrics.snapshot().directions
+        assert states[Direction.OUT].text_only is True
+        assert states[Direction.IN].text_only is False
+
+        session.set_mute_out(False)
+        assert session.metrics.snapshot().directions[Direction.OUT].text_only is False
+    finally:
+        session.shutdown()
+
+
+def test_a_muted_direction_that_will_be_closed_is_not_text_only(session_args, fake_ports):
+    """It runs for SUPPRESSED_SUSPEND_S more and is then `suspended (mute)`."""
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    session.setup()
+    try:
+        session.set_mute_out(True)
+        assert session.metrics.snapshot().directions[Direction.OUT].text_only is False
+    finally:
+        session.shutdown()
+
+
+def test_bypass_closes_the_incoming_session_too_when_asked(session_args, fake_ports):
+    """--no-translate-in-bypass: both sessions bill for audio discarded on arrival."""
+    session_args.translate_in_bypass = False
     session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
     session.setup()
     try:
@@ -772,6 +915,35 @@ def test_bypass_tells_both_interpreters_that_nobody_is_listening(
         )
         session.set_bypass(False)
         assert all(session.interpreters[d]._unwanted_since is None for d in Direction)
+    finally:
+        session.shutdown()
+
+
+def test_the_pane_is_told_when_a_direction_is_translating_for_the_eye_only(
+    session_args, fake_ports
+):
+    """`running` beside a lit bypass key, with no sound, reads as a fault."""
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    session.setup()
+    try:
+        session.set_bypass(True)
+        states = session.metrics.snapshot().directions
+        assert states[Direction.IN].text_only is True
+        assert states[Direction.OUT].text_only is False
+
+        session.set_bypass(False)
+        assert session.metrics.snapshot().directions[Direction.IN].text_only is False
+    finally:
+        session.shutdown()
+
+
+def test_a_direction_bypass_closes_is_not_called_text_only(session_args, fake_ports):
+    session_args.translate_in_bypass = False
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    session.setup()
+    try:
+        session.set_bypass(True)
+        assert session.metrics.snapshot().directions[Direction.IN].text_only is False
     finally:
         session.shutdown()
 

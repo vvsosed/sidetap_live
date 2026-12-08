@@ -103,7 +103,9 @@ SINK_STALL_S = 1.0
 IDLE_SUSPEND_S = 45.0
 
 # Seconds a direction's output must go unwanted - bypass or mute - before its
-# session is closed. Holding one open costs $0.0006 a second ($3.50/M in,
+# session is closed. IN under bypass is not unwanted: its audio is discarded
+# and its text is read, so it stays open unless --no-translate-in-bypass
+# (run._apply_suppression_locked). Holding one open costs $0.0006 a second ($3.50/M in,
 # $21.00/M out, 25 tokens a second): $2.21 an hour per direction for audio
 # discarded on arrival. The 30 min mute on the 2026-10-09 call bought 2,129 s
 # of it, about $1.12; IDLE_SUSPEND_S cannot catch that, keying on input

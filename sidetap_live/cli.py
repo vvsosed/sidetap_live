@@ -206,10 +206,24 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help=f"close the session after {int(IDLE_SUSPEND_S)}s of silence, or "
-             f"after {int(SUPPRESSED_SUSPEND_S)}s of bypass or mute, and "
-             "reopen when it is wanted again. On by default - leaving it off "
-             "bills continuously for a session nobody is listening to, which "
-             "is about $2.21 an hour per direction",
+             f"after {int(SUPPRESSED_SUSPEND_S)}s of mute or of a bypass that "
+             "holds it, and reopen when it is wanted again. On by default - "
+             "leaving it off bills continuously for a session nobody is "
+             "listening to, which is about $2.21 an hour per direction",
+    )
+    out.add_argument(
+        "--translate-in-bypass",
+        dest="translate_in_bypass",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="go on translating what they say while bypass is on, as text in "
+             "the pane and the transcript; you hear the original. On by "
+             "default. It is billed like any open session, about $0.04 a "
+             f"minute until they have been silent for {int(IDLE_SUSPEND_S)}s. "
+             "--no-translate-in-bypass "
+             f"closes the incoming session {int(SUPPRESSED_SUSPEND_S)}s into "
+             "a bypass and reopens it on release, unless --no-idle-suspend "
+             "is given, which closes nothing",
     )
     out.add_argument("--no-tui", action="store_true", help="plain console logging")
     out.add_argument("-v", "--verbose", action="store_true")

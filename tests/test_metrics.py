@@ -84,3 +84,12 @@ def test_the_two_streams_accumulate_independently():
     metrics.append_text(Direction.IN, source=" kak dela")
     state = metrics.snapshot().directions[Direction.IN]
     assert (state.source, state.target) == ("privet kak dela", "hello")
+
+
+def test_text_only_is_recorded_per_direction():
+    """Bypass keeps IN translating with its audio discarded; OUT it closes."""
+    metrics = Metrics()
+    metrics.set_text_only(Direction.IN, True)
+    states = metrics.snapshot().directions
+    assert states[Direction.IN].text_only is True
+    assert states[Direction.OUT].text_only is False

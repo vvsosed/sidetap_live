@@ -1,6 +1,6 @@
 # Manual smoke checklist
 
-The automated suite is 554 tests that run with no audio hardware, no network
+The automated suite is 571 tests that run with no audio hardware, no network
 and no credentials. That property is why it is worth having — and it is also
 exactly why it cannot answer anything below.
 
@@ -265,7 +265,7 @@ compare the panes against what you noted at the five-minute mark:
   one write to `pw-cat`. `DUCK FAILING` is the other name: the original is
   audible at full volume under the translation. Neither has fired on a real
   call; the 2026-10-15 report that prompted them was bypass's own 30 s
-  suspend, now labelled `suspended (bypass)` on the pane. Both are reported
+  suspend, which the incoming direction no longer has. Both are reported
   only. Run with `--probe-audio` and the probe records the playout side once
   a second — backlog, chunks written, duck state, seconds blocked — beside
   the model's chunks.
@@ -306,9 +306,11 @@ to be true on release, and only an ear can check them:
   heard. The pre-roll spans the release boundary and is cleared for exactly
   this reason; if they heard it, that is a serious bug, not a tuning problem.
 
-Watch `session` in the pane go `suspended (mute)` after 30 s muted, and
-`suspended (bypass)` under `b`, then back to `running` on release. `rot` must
-not climb — a mute is not a rotation.
+Watch `session` in the OUT pane go `suspended (mute)` after 30 s muted, and
+`suspended (bypass)` after 30 s under `b`, then back to `running` on release.
+The IN pane under `b` must read `running (text only)` instead, with its text
+still moving past the 30 s mark. `rot` must not climb — a mute is not a
+rotation.
 
 Afterwards, confirm it in the log rather than trusting memory:
 
@@ -470,6 +472,24 @@ this checklist is for — treat these as unconfirmed until it has been run:
   rows for 1 and 64 are exact digital silence and what the drain acts on.
   Set its figures beside `docs/experiments/06-padding-separability.md` and
   the addendum to experiment 8.
+
+- **Bypass keeps the incoming direction translating.** Verified against the
+  fakes, and on one call by accident: on 2026-12-08 the suspend constant was
+  raised by hand, which held the session open through 641 s of bypass with
+  no alarm and an empty queue. That is not this code path, which also lets
+  the direction idle-suspend and wake while bypassed. Hold `b` for over a
+  minute while the remote party talks: the IN pane must read
+  `running (text only)`, its text must keep coming, and you must hear the
+  original and no translated speech. Let them fall silent for 45 s: the pane
+  goes to a bare `suspended`, and their next sentence wakes it. Release: the
+  translated voice is back within a sentence, with no two-second hole. Do it
+  once more the other way round: let them fall silent for 45 s, then
+  release, and the pane must go to `running` on the release itself, before
+  anyone has spoken. Then
+  read the transcript for a gap in THEIR side where the bypass was; your own
+  side stops 30 s in, as it always has. With
+  `--no-translate-in-bypass` the pane must read `suspended (bypass)` at 30 s
+  as it used to.
 
 - **The status line is pinned to the bottom of each pane.** It used to sit
   under the text and move down as lines wrapped, and on an 80x24 terminal a
