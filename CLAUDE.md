@@ -26,7 +26,7 @@ interpreter, which is answerable without a baseline.
 
 `sidetap_live/` is the application; see **Architecture** below.
 
-`tests/` holds **509 tests that run with no audio hardware, no network and no
+`tests/` holds **554 tests that run with no audio hardware, no network and no
 credentials** — every subprocess, socket and clock sits behind a `Protocol` in
 `ports.py`, with a real implementation in `adapters.py` and a fake in
 `tests/conftest.py`. Verify that property still holds with:
@@ -43,17 +43,19 @@ mattered. CI runs `uvx ruff check .` alongside it; the ruleset in
 `pyproject.toml` is deliberately narrow and says why, because a linter that
 flags the design is a linter that gets switched off.
 
-`docs/experiments/` records the eight measurements the design rests on, in
-seven files: the `1007` region-subtag post-mortem is an addendum at the end of
+`docs/experiments/` records the nine measurements the design rests on, in
+eight files: the `1007` region-subtag post-mortem is an addendum at the end of
 `01-connect.md` rather than a file of its own, because it was found by a real
 call failing rather than by an experiment. **Experiment 6 corrects experiments
 2 and 4** — both were calibrated on sessions with nothing to translate, and
 neither described a live call. **Experiment 7 corrects experiment 5's
 premise** that nothing but the target language can be told to this model: a
 `system_instruction` glossary is obeyed, which is what `--context` is.
+**Experiment 8 is about another model**: it fed the same clips to
+`gemini-4-live-translate`, which `--model` tries and nothing defaults to.
 **Prefer a number from there
 over a claim from memory — and prefer one taken from a real call over one
-taken from a fed clip.** Six of the eight contradicted either Google's
+taken from a fed clip.** Six of the first eight contradicted either Google's
 documentation, the original design, or an earlier experiment, and three of
 those produced code that passed every offline test and failed only on a live
 call.
@@ -86,12 +88,13 @@ pw-cli --version                   # needs >= 0.3.60
 pw-dump | head                     # graph as JSON
 wpctl status                       # sinks/sources, incl. this program's nodes
 
-uv run pytest -q                                    # 509 tests, no audio/network/creds
+uv run pytest -q                                    # 554 tests, no audio/network/creds
 uvx ruff check .                                    # lint; CI runs this too
 uv run sidetap-live devices                         # run this MID-CALL, not before
 uv run sidetap-live doctor                          # environment checks
 uv run sidetap-live doctor --their-lang ru-RU --my-lang en-US   # probe BOTH languages
 uv run sidetap-live doctor --my-lang ru-RU --context FILE       # and the --context file
+uv run sidetap-live doctor --model gemini-4-live-translate      # can this key use another model
 uv run sidetap-live doctor --install                # write the virtual-mic config (once)
 uv run sidetap-live doctor --repair                 # replay the journal after a crash
 uv run sidetap-live run --app zoom --their-lang ru-RU --my-lang en-US
@@ -235,7 +238,7 @@ preference and these are not.
   with nothing on screen explaining why.
 - **Third-party imports are lazy**, inside the function bodies that need them —
   `google.genai` in `live.py`, `cli.py` and `run.py`; `webrtcvad` in
-  `activity.py`. This is what lets 509 tests import the package with no
+  `activity.py`. This is what lets 554 tests import the package with no
   credentials configured at all.
 - **Every state transition happens on the pump thread; the receive thread only
   records.** `Closed` sets a flag, a handle is stored — and the pump acts on
@@ -564,6 +567,44 @@ let either program's `doctor --repair` tear down the other's live duck.
   translation heard**: one
   session transcribed "using guanidinium" and still said "гуанилмочевины".
   Believe a mishearing only when the transcript and the translation agree.
+- **`--model` tries a successor; it does not make one trusted.**
+  `gemini-4-live-translate` came out on 2026-12-02, and Google calls it a
+  drop-in replacement at the same rates. The default stays
+  `gemini-3.5-live-translate-preview`, because every figure in this file was
+  measured on it and Google documents none of them for the new one: the ~3 s
+  silent start that `SESSION_PROBATION_S` and make-before-break are sized
+  for, `GoAway` near 540 s, the 1.089x and 1.123x delivery pace, the exact
+  digital silence between utterances that the drain acts on, the idle peak
+  that `SPEECH_PEAK` sits above. **On fed clips it fits every threshold
+  built on them** (`docs/experiments/08-gemini-4-live-translate.md`): the same
+  1.00-1.01x pace, silent when idle and on its own target language, speech
+  as far above 2000, and a silent start 1.1-1.5 s shorter in every arm:
+  1.7-1.9 s against 3.1-3.2 s in IN's shape, and 2.9 s against 3.9 s with
+  echo on and input already in the target language. Two of those figures
+  themselves do not carry over. Its pauses are often a floor peaking at
+  1-15 and not exact zeros, which the drain's threshold of 64 does not
+  care about and anyone reading a probe must: count frames under 64 there.
+  And **it sent no `GoAway` in 720 s**, so when and how it ends a
+  connection is unknown and the rotation is untested on it. It took two
+  glossary terms of three in every instructed run and the third in one run
+  of three. **One real call, IN only** (2026-12-08, that file's addendum):
+  1.00-1.02x in all 160 ten-second windows, a playout queue that never
+  passed 0.6 s, 21.0% of the stream in runs the drain acts on at 64, and a
+  session of 874 s with no `GoAway`. **OUT has not been run on a real call,
+  and the rotation has never happened on this model.** The model is one more
+  user-supplied value in the setup message, and the only one a key can
+  simply not have, so `doctor --model NAME` probes it and
+  `_on_direction_fatal` names it as a suspect when it is not the default.
+  `doctor` refuses `--no-api-check` beside `--model`, `--context` or a
+  language: the live session is the only check any of them reaches, and
+  skipping it printed `All checks passed.` about a model that was never
+  opened. On another model it probes English first, adding `en` if none was
+  named, so a refusal there is about the key or the model and any later one
+  is about the language; probed in the order given, a language that model
+  refuses read as "this key cannot use that model".
+  The transcript header and the log record the model a call was actually
+  made on; before this flag the header wrote the constant and the log named
+  no model at all.
 - **Output billing does not stop during pauses, and a suppressed direction
   is still a direction you pay for.** The model streams output continuously
   while a session is open, so a call with ordinary conversational gaps bills

@@ -338,3 +338,31 @@ def test_a_line_separator_in_transcribed_text_does_not_split_its_record(tmp_path
     lines = transcript.jsonl_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert json.loads(lines[1])["text"] == said
+
+
+def test_the_header_names_the_model_the_call_actually_used(tmp_path):
+    """Two models are compared by reading their transcripts side by side.
+
+    The model was a constant, so a call made on another one would have been
+    filed under the old name, in the .jsonl and in all three renderings.
+    """
+    transcript = EventTranscript(tmp_path, session="s1", model="gemini-4-live-translate")
+    transcript.write(event(0.0, Direction.IN, "source", "hello"))
+    transcript.write(event(1.0, Direction.IN, "target", "привет"))
+    transcript.close()
+
+    first = json.loads(transcript.jsonl_path.read_text().splitlines()[0])
+    assert first["meta"]["model"] == "gemini-4-live-translate"
+    for path in (transcript.md_path, transcript.original_path, transcript.translated_path):
+        assert "(gemini-4-live-translate)" in path.read_text(encoding="utf-8")
+
+
+def test_the_header_names_the_default_model_when_none_is_given(tmp_path):
+    from sidetap_live.live import MODEL
+
+    transcript = EventTranscript(tmp_path, session="s1")
+    transcript.close()
+
+    first = json.loads(transcript.jsonl_path.read_text().splitlines()[0])
+    assert first["meta"]["model"] == MODEL
+    assert f"({MODEL})" in transcript.md_path.read_text(encoding="utf-8")

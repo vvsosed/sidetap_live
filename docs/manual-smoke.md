@@ -1,6 +1,6 @@
 # Manual smoke checklist
 
-The automated suite is 509 tests that run with no audio hardware, no network
+The automated suite is 554 tests that run with no audio hardware, no network
 and no credentials. That property is why it is worth having — and it is also
 exactly why it cannot answer anything below.
 
@@ -452,6 +452,24 @@ this checklist is for — treat these as unconfirmed until it has been run:
   check 7 as well: no session with an instruction has been fed audio already
   in its target language, so whether IN still falls silent and lets the raw
   voice through is unmeasured.
+
+- **`--model` opens both directions on another model.**
+  `gemini-4-live-translate` has been run on fed clips and on one call with
+  OUT muted (`docs/experiments/08-gemini-4-live-translate.md`). On both it
+  fitted every threshold this program takes from its predecessor, and it
+  **sent no `GoAway`**: not in twelve idle minutes, not in a 14.6-minute
+  session of the call. Ask `doctor --model NAME` first; then, on the first
+  call with OUT in use, add `--probe-audio` and watch four things. The backlog (check 11): the drain acts on frames under 64, and on
+  a clip this model's pauses stayed under that even where they were not
+  exact zeros; a call is where that has to hold, or the queue fills. The
+  duck reopening (check 4), which is keyed on `SPEECH_PEAK`. The rotation
+  (check 5), which on this model has no known time: the log says when a
+  `GoAway` arrives, if one does, and a session that ends without one shows
+  as a reconnect. And the first seconds after a wake (check 6).
+  Afterwards run `scripts/analyse_audio_probe.py` on the probe file; its
+  rows for 1 and 64 are exact digital silence and what the drain acts on.
+  Set its figures beside `docs/experiments/06-padding-separability.md` and
+  the addendum to experiment 8.
 
 - **The status line is pinned to the bottom of each pane.** It used to sit
   under the text and move down as lines wrapped, and on an 80x24 terminal a
