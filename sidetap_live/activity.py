@@ -84,6 +84,24 @@ class SpeechActivity:
             self._last_speech = self._clock.monotonic()
         return self._speaking
 
+    def skip(self) -> bool:
+        """A block the detector is not to be shown. Reads as no speech.
+
+        For a block the microphone gate replaced with silence. webrtcvad
+        tracks the noise floor, and shown a run of digital zeros it lowers
+        that floor to nothing, then calls the room's own noise speech once
+        the microphone is back: 109 of 121 blocks after a hold, against 13 of
+        121 with the held blocks kept from it. The same room untouched scores
+        20 of 209 (2026-12-11). Every one of those would wake the outgoing
+        session.
+
+        Still not a gate: the block was replaced before it got here, and
+        this decides nothing about what is sent. The silence clock is left
+        running, so a direction that is held and quiet idles out as usual.
+        """
+        self._speaking = False
+        return False
+
     def restart_silence(self) -> None:
         """Count silence from now. Still returns no audio and gates nothing.
 

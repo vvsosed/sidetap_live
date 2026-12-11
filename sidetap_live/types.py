@@ -150,6 +150,10 @@ class AudioChunk:
     track: str
     pcm: bytes
     t_start: float
+    # The microphone gate replaced this block with silence (--mic-gate). Said
+    # here and not left to be inferred from the zeros, because the speech
+    # detector must not be shown such a block: see SpeechActivity.skip.
+    held: bool = False
 
 
 class SessionState(StrEnum):

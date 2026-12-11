@@ -690,6 +690,19 @@ def test_bypass_keeps_translating_unless_told_otherwise():
     assert parse("--no-translate-in-bypass").translate_in_bypass is False
 
 
+def test_the_microphone_gate_is_off_unless_asked_for():
+    """With headphones it only takes away the right to interrupt."""
+    assert parse().mic_gate is False
+    assert parse("--mic-gate").mic_gate is True
+
+
+def test_the_help_says_what_the_microphone_gate_costs():
+    run_parser = build_parser()._subparsers._group_actions[0].choices["run"]
+    action = next(a for a in run_parser._actions if a.dest == "mic_gate")
+    assert "cannot be heard" in action.help
+    assert "headphones" in action.help
+
+
 def test_the_help_says_what_translating_through_bypass_costs():
     run_parser = build_parser()._subparsers._group_actions[0].choices["run"]
     action = next(a for a in run_parser._actions if a.dest == "translate_in_bypass")

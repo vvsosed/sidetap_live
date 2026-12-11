@@ -1,6 +1,6 @@
 # Manual smoke checklist
 
-The automated suite is 571 tests that run with no audio hardware, no network
+The automated suite is 612 tests that run with no audio hardware, no network
 and no credentials. That property is why it is worth having — and it is also
 exactly why it cannot answer anything below.
 
@@ -507,6 +507,37 @@ this checklist is for — treat these as unconfirmed until it has been run:
   disappeared from the pane and a stray `[/b]` raised inside the refresh and
   ended the dashboard, and the call with it. Covered offline; on a call there
   is nothing to do but notice a bracket when one comes by.
+
+- **`--mic-gate` has never been on a call.** It was run against a real room
+  with test tones on 2026-12-11, each hold 0.1 s shorter than it is now:
+  six bursts, 339 leaked 10 ms frames in the raw microphone, none in what
+  the outgoing direction was handed. That is one desk, one volume, and
+  tones. On loudspeakers, with the flag:
+  1. While they speak, the outgoing pane must read `mic held`, and go on
+     reading it until about half a second after the translation stops.
+  2. Let them talk for a minute while you say nothing. The outgoing pane
+     must stay `suspended`: if it goes to `running`, the leak is still
+     waking it, and that is the bill the gate was meant to stop.
+  3. Ask them whether they hear themselves, in either language. They must
+     not.
+  4. Answer the moment the translation ends. Ask whether your first word
+     arrived; if it did not, `TRANSLATION_HOLD_S` is costing more than it
+     saves at your volume.
+  5. Have them make a noise in the middle of your sentence. The hole they
+     hear in it is the documented price, not a fault; what matters is that
+     the rest of the sentence still arrives and is still translated, which
+     is the one thing about the model nobody has measured here.
+  6. Turn the speakers up and repeat 2 and 3. The holds were timed at one
+     volume, and a louder room rings for longer.
+  7. Press `b`. `mic held` must disappear from the pane: under bypass your
+     microphone is linked straight to the messenger.
+  ```bash
+  grep "mic gate" transcripts/<session>.log    # on, and how much it silenced
+  ```
+  A gate that holds for the whole call - `mic held` on screen while nobody
+  is speaking - means the call's stream is never quieter than
+  `MIC_GATE_PEAK`; report what the messenger was, because that level has
+  not been measured for any of them.
 
 ## Things that are known-untested
 

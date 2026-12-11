@@ -146,6 +146,7 @@ uv run sidetap-live run \
 | `--context` | a text file telling the model what the call is about — see [Telling the model about the call](#telling-the-model-about-the-call). Off by default |
 | `--model` | the live-translate model both directions open. Defaults to `gemini-3.5-live-translate-preview`, the one every threshold in this program was measured on. A successor — `gemini-4-live-translate` came out on 2026-12-02 — is tried by naming it; ask `doctor --model NAME` first whether your key can use it |
 | `--mic` | an exact `node.name`, or a case-insensitive substring of its name or description; defaults to your default source |
+| `--mic-gate` | for loudspeakers: the outgoing direction hears silence while they, or the translation, can be heard, so your microphone does not send the call back translated. You cannot be heard while incoming sound is playing — see [On loudspeakers](#on-loudspeakers). Off by default; with headphones it only costs you that |
 | `--duck-level` | how loud their original stays under the translation. `0.0` (default) replaces it; `0.2` is interpreter-booth mode |
 | `--no-echo-out` | when you already speak their language, send nothing rather than synthesised audio |
 | `--no-idle-suspend` | keep the session open through long silences, and through a bypass or mute (bills continuously — about $2.21 an hour per direction) |
@@ -358,6 +359,37 @@ leaves the dashboard up and says so in the subtitle.
 and on both directions. **It cannot cut the audio already inside `pw-cat`'s
 buffer**, so expect a short tail.
 
+### On loudspeakers
+
+**Use headphones if you can.** On loudspeakers your microphone hears the
+call: the translation is picked up and translated back at the people who
+said it, their original is echoed to them the same way, and the outgoing
+session is opened and billed by a voice that is not yours. The messenger's
+echo cancellation cannot remove it, because what comes back is a synthesised
+voice, seconds late. Measured on the author's desk, sound from the speakers
+reached the microphone 23 to 30 dB down, which is plenty.
+
+`--mic-gate` is for when you cannot. While their voice or the translation is
+audible, the outgoing direction is fed silence in place of your microphone,
+and the outgoing pane reads `mic held`. **The price is that you cannot talk
+over anything:**
+
+- Nothing you say while they are speaking, or while the translation of them
+  is playing, reaches them. The translation runs a couple of seconds behind
+  them, and the microphone reopens about half a second after it stops.
+- A cough or an "mhm" from anyone during your own sentence cuts a hole in
+  it, and they hear nothing for that stretch.
+- It knows only about the call. Music from another application reaches your
+  microphone as before.
+- Under bypass it does nothing: there your microphone goes straight to the
+  messenger and this program is not in the path. What leaks then is the
+  ordinary echo a messenger's own echo cancellation is there for.
+
+The log ends with how much of your microphone was silenced. Run against a
+real room with test tones, nothing got past it; **no call has been made with
+it yet**, so whether the model minds a microphone that cuts in and out is
+not known.
+
 ## Output
 
 Ctrl-C writes four files into `transcripts/`, all sharing one session stem:
@@ -448,7 +480,7 @@ Real, current limitations — not aspirational TODOs.
   ru↔en Teams calls, and three of this program's worst bugs passed every
   offline test and showed up only on one. What those calls did not cover is
   `docs/manual-smoke.md`, worked through as a checklist: fifteen items, every
-  one of them something the 571 automated tests structurally cannot reach, and
+  one of them something the 612 automated tests structurally cannot reach, and
   a list at its end of changes no run has exercised yet.
 
 ## More detail
