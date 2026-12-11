@@ -14,12 +14,14 @@ from .cost import Rates
 from .interpreter import DirectionInterpreter, InterpreterConfig
 from .live import MODEL, build_factory
 from .metrics import Health, Metrics
+from .micgate import GatedMic, MicGate
 from .playout import DuckControl, Playout, earcon
 from .ports import LinkResult
 from .preroll import PreRoll
 from .routing import JOURNAL_PATH, VIRTMIC_SINK, Router
 from .transcript import EventTranscript
 from .types import (
+    BLOCK_MS,
     LAG_CAP_S,
     NO_AUDIO_S,
     TARGET_LATENCY_S,
@@ -117,6 +119,10 @@ class Session:
         # Same reason, and here rather than only in setup(): otherwise a
         # failure before that line shows shutdown()'s AttributeError instead.
         self._probe = None
+        # --mic-gate. Both None without the flag, and then nothing stands
+        # between a capture queue and its pump.
+        self.mic_gate: MicGate | None = None
+        self._gated_mic: GatedMic | None = None
 
     def setup(self) -> None:
         args = self._args
@@ -208,6 +214,16 @@ class Session:
                 self.transcript.jsonl_path.with_suffix(".audio-probe.jsonl")
             )
 
+        # getattr, as with `context`. Built before the playouts, because
+        # the incoming one has to tell it what it plays.
+        if getattr(args, "mic_gate", False):
+            self.mic_gate = MicGate(self._clock)
+            log.info(
+                "mic gate: on - the outgoing direction hears silence while "
+                "the call or its translation is audible, so nothing you say "
+                "then reaches the other party"
+            )
+
         # Which language each direction translates INTO: what reaches your
         # ears is in your language, what reaches theirs is in theirs.
         lang_targets = {
@@ -246,6 +262,14 @@ class Session:
                 lag_cap_s=lag_cap,
                 target_latency_s=target_latency,
                 clock=self._clock.monotonic,
+                # Only IN plays to the loudspeakers. OUT's playout goes to
+                # the virtual microphone: held by that, the user could never
+                # finish a sentence.
+                on_speech=(
+                    self.mic_gate.note_translation
+                    if self.mic_gate is not None and direction is Direction.IN
+                    else None
+                ),
             )
             self.playouts[direction] = playout
 
@@ -286,6 +310,14 @@ class Session:
         )
 
     def start(self) -> None:
+        if self.mic_gate is not None:
+            # On the capture thread, before the block is queued: the gate
+            # must go on hearing the call if IN's pump has stopped, which is
+            # when the original plays raw from the loudspeakers.
+            gate, origin = self.mic_gate, self.capture.t0
+            self.capture.observers[Direction.IN.track] = (
+                lambda chunk: gate.note_original(chunk.pcm, origin + chunk.t_start)
+            )
         self.capture.start()
         # A stream that restarts mid-call must be routed through the duck.
         self._spawn(self.router.run, (self.stop,), "routing-watch")
@@ -295,7 +327,7 @@ class Session:
             self._spawn(
                 interpreter.pump,
                 (
-                    self.capture.queues[direction.track],
+                    self._chunks_for(direction),
                     _EitherEvent(self.stop, self.direction_stop[direction]),
                 ),
                 f"pump-{direction.value}",
@@ -305,6 +337,22 @@ class Session:
                 (self.stop,),
                 f"playout-{direction.value}",
             )
+
+    def _chunks_for(self, direction: Direction):
+        """What this direction's pump reads: its capture queue, or for OUT
+        under --mic-gate the microphone as the gate lets it be heard, one
+        block late and silent while IN is audible.
+        """
+        chunks = self.capture.queues[direction.track]
+        if self.mic_gate is None or direction is Direction.IN:
+            return chunks
+        self._gated_mic = GatedMic(
+            chunks,
+            self.mic_gate,
+            origin=self.capture.t0,
+            on_block=self.metrics.set_mic_held,
+        )
+        return self._gated_mic
 
     def _on_direction_fatal(self, direction: Direction, exc: BaseException) -> None:
         """One direction died of a configuration error.
@@ -627,6 +675,14 @@ class Session:
                     self._probe.close()
                 except Exception:
                     log.exception("could not write the audio probe")
+            if self._gated_mic is not None:
+                # The only record of how much of the user's side the gate
+                # withheld: under the TUI nobody saw `mic held` come and go.
+                log.info(
+                    "mic gate: silenced %.1f s of %.1f s of microphone",
+                    self._gated_mic.held_blocks * BLOCK_MS / 1000,
+                    self._gated_mic.blocks * BLOCK_MS / 1000,
+                )
 
 
 def run_session(args, *, graph, launcher, linker, clock, sessions=None,

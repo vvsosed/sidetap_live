@@ -249,7 +249,13 @@ class DirectionInterpreter:
         # Every block, SUSPENDED included: a stalled sink blocks the playout
         # thread whatever the session is doing, so nothing would play on wake.
         self._check_sink()
-        speaking = self._activity.observe(chunk.pcm)
+        if chunk.held:
+            # The microphone gate silenced this block. It is sent and kept
+            # in the pre-roll like any other, but the detector must not see
+            # it: see SpeechActivity.skip.
+            speaking = self._activity.skip()
+        else:
+            speaking = self._activity.observe(chunk.pcm)
         self._preroll.add(chunk.pcm)
         if speaking:
             with self._lock:

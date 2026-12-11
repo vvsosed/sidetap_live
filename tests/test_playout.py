@@ -146,6 +146,38 @@ def test_a_full_chunk_is_written_and_closes_the_duck():
     assert volume.calls == [(7, 0.0)]
 
 
+def test_speech_is_announced_before_it_is_written():
+    """For the microphone gate, which has to know before the loudspeakers
+    do: the write is where the playout thread blocks."""
+    written_when_told = []
+    playout, sink, _ = build(on_speech=lambda: written_when_told.append(len(sink.chunks)))
+    playout.submit(SPEECH)
+    playout.tick()
+    assert written_when_told == [0]
+
+
+def test_silence_is_not_announced_as_speech():
+    """Neither an empty queue nor the model's own idle stream: the model
+    never stops sending, so announcing bytes would hold the microphone for
+    the whole call."""
+    told = []
+    playout, _, _ = build(on_speech=lambda: told.append(1))
+    playout.tick()
+    playout.submit(b"\x00\x00" * (CHUNK_BYTES // 2))
+    playout.tick()
+    assert told == []
+
+
+def test_a_suppressed_playout_announces_nothing():
+    """Under bypass nothing it was given is played."""
+    told = []
+    playout, _, _ = build(on_speech=lambda: told.append(1))
+    playout.set_suppressed(True)
+    playout.submit(SPEECH)
+    playout.tick()
+    assert told == []
+
+
 def test_an_empty_queue_writes_silence_and_keeps_the_duck_shut_until_the_hold():
     playout, sink, volume = build()
     playout.submit(SPEECH)

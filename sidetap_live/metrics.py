@@ -88,6 +88,10 @@ class Snapshot:
     # while bypassed changes what you come back to, so the TUI must know which
     # the user asked for.
     muted_out: bool = False
+    # --mic-gate is feeding the outgoing direction silence right now, because
+    # incoming sound is audible. The pane says so: while it is true, nothing
+    # the user says is going anywhere.
+    mic_held: bool = False
     # Session-wide: percentage of wall clock where BOTH tracks carry speech.
     # None when it cannot be measured.
     overlap_pct: float | None = 0.0
@@ -100,6 +104,7 @@ class Metrics:
         self._cost_usd = 0.0
         self._bypassed = False
         self._muted_out = False
+        self._mic_held = False
         self._overlap_pct = 0.0
 
     def append_text(self, direction: Direction, *, source: str | None = None,
@@ -244,6 +249,10 @@ class Metrics:
         with self._lock:
             self._muted_out = value
 
+    def set_mic_held(self, value: bool) -> None:
+        with self._lock:
+            self._mic_held = value
+
     def set_bypassed(self, value: bool) -> None:
         with self._lock:
             self._bypassed = value
@@ -260,5 +269,6 @@ class Metrics:
                 cost_usd=self._cost_usd,
                 bypassed=self._bypassed,
                 muted_out=self._muted_out,
+                mic_held=self._mic_held,
                 overlap_pct=self._overlap_pct,
             )

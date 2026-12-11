@@ -108,6 +108,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sources.add_argument("--mic", help="microphone node name or substring")
     sources.add_argument(
+        "--mic-gate",
+        dest="mic_gate",
+        action="store_true",
+        help="for loudspeakers: feed the outgoing direction silence while "
+             "they, or the translation, can be heard, so your microphone "
+             "does not send the call back translated. You cannot be heard "
+             "while incoming sound is playing, and a noise from anyone "
+             "during your sentence cuts a hole in it. Off by default: with "
+             "headphones it only costs you that",
+    )
+    sources.add_argument(
         "--latency", default="100ms", help="PipeWire stream latency (default 100ms)"
     )
 
