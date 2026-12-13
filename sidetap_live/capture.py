@@ -6,6 +6,7 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .graph import SINK, SOURCE, PwGraph
@@ -144,9 +145,17 @@ class PipeWireCapture:
         self.stop = threading.Event()
         self.recorders: dict[str, Recorder] = {}
         self.queues: dict[str, DroppingQueue] = {}
+        # Per track: called on the capture thread with each chunk, before it
+        # is queued. For the microphone gate, which has to hear of the call's
+        # sound even when the incoming pump is not there to read it - a dead
+        # incoming direction is when the original plays raw.
+        self.observers: dict[str, Callable[[AudioChunk], None]] = {}
         self.dead_tracks: set[str] = set()
         self._threads: list[threading.Thread] = []
-        self._t0 = clock.monotonic()
+        # What every chunk's t_start counts from, on the injected clock.
+        # Public for the microphone gate, which sets a block's capture time
+        # against times it reads from that clock itself.
+        self.t0 = clock.monotonic()
 
         for spec in plan_recorders(graph.snapshot(), config):
             self.recorders[spec.track] = Recorder(spec, launcher)
@@ -202,8 +211,20 @@ class PipeWireCapture:
             chunk = AudioChunk(
                 track=track,
                 pcm=block,
-                t_start=self._clock.monotonic() - self._t0,
+                t_start=self._clock.monotonic() - self.t0,
             )
+            observe = self.observers.get(track)
+            if observe is not None:
+                try:
+                    observe(chunk)
+                except Exception:
+                    # A watcher's bug must not become a track delivering
+                    # nothing. Dropped, so it is said once and not per block.
+                    log.exception(
+                        "the observer of track %r failed and has been dropped",
+                        track,
+                    )
+                    self.observers.pop(track, None)
             self.queues[track].put(chunk)
 
         failure = recorder.failure()

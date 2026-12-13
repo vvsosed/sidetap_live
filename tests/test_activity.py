@@ -48,6 +48,38 @@ def test_silence_accumulates_from_construction_when_nobody_has_spoken():
     assert activity.silence_s() == pytest.approx(60.0)
 
 
+def test_a_skipped_block_is_never_shown_to_the_detector_and_reads_as_silence():
+    """For a block the microphone gate silenced.
+
+    Shown the zeros, webrtcvad lowers its idea of the room's noise to digital
+    silence and then calls the room itself speech once the microphone is
+    back: 109 of 121 blocks after a hold, against 13 of 121 when the held
+    blocks were kept from it (2026-12-11, twenty seconds of a quiet room).
+    Each of those wakes the outgoing session, which is the bill the gate was
+    supposed to stop.
+    """
+    shown = []
+
+    def detector(pcm):
+        shown.append(pcm)
+        return True
+
+    clock = FakeClock()
+    activity = SpeechActivity(detector, clock)
+    activity.observe(SPEECH)
+    clock.advance(2.0)
+
+    assert activity.skip() is False
+    assert activity.speaking is False
+    assert shown == [SPEECH]
+    # The silence clock is left running: held and quiet is still quiet.
+    assert activity.silence_s() == pytest.approx(2.0)
+
+
+def test_skipping_works_without_a_detector_too():
+    assert SpeechActivity(None, FakeClock()).skip() is False
+
+
 def test_it_is_not_a_gate():
     """Regression guard. sidetap's vad.py had .allows(pcm) and decided what to
     send; handing a continuous-audio model a discontinuous stream is the one

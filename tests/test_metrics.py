@@ -86,6 +86,13 @@ def test_the_two_streams_accumulate_independently():
     assert (state.source, state.target) == ("privet kak dela", "hello")
 
 
+def test_a_held_microphone_is_in_the_snapshot():
+    metrics = Metrics()
+    assert metrics.snapshot().mic_held is False
+    metrics.set_mic_held(True)
+    assert metrics.snapshot().mic_held is True
+
+
 def test_text_only_is_recorded_per_direction():
     """Bypass keeps IN translating with its audio discarded; OUT it closes."""
     metrics = Metrics()

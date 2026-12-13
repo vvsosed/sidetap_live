@@ -593,6 +593,50 @@ async def test_a_direction_suspended_by_mute_says_so_on_out_only():
         assert "suspended" in line_in and "(mute)" not in line_in, line_in
 
 
+@pytest.mark.asyncio
+async def test_a_held_microphone_is_named_on_the_outgoing_pane():
+    """--mic-gate: while it holds, nothing the user says is going anywhere,
+    and `running` alone would not tell them."""
+    from textual.widgets import Static
+
+    metrics = Metrics()
+    metrics.set_session_state(Direction.OUT, SessionState.RUNNING)
+    metrics.set_mic_held(True)
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        line_in = str(app.query_one("#stats-in", Static).content)
+        line_out = str(app.query_one("#stats-out", Static).content)
+        assert "mic held" in line_out, line_out
+        assert "mic held" not in line_in, line_in
+
+
+@pytest.mark.asyncio
+async def test_an_open_microphone_is_not_remarked_on():
+    from textual.widgets import Static
+
+    metrics = Metrics()
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert "mic held" not in str(app.query_one("#stats-out", Static).content)
+
+
+@pytest.mark.asyncio
+async def test_under_bypass_the_microphone_is_not_called_held():
+    """There it is linked straight to the messenger, and the gate is not in
+    that path: the other party hears every word."""
+    from textual.widgets import Static
+
+    metrics = Metrics()
+    metrics.set_bypassed(True)
+    metrics.set_mic_held(True)
+    app = SidetapLiveApp(metrics=metrics, session=None)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert "mic held" not in str(app.query_one("#stats-out", Static).content)
+
+
 def _marked(name: str) -> str:
     """As much text as one stream ever holds, with a marker at each end."""
     from sidetap_live.metrics import LIVE_TEXT_CHARS

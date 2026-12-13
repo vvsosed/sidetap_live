@@ -197,6 +197,91 @@ def test_pump_timestamps_chunks_from_the_clock(idle_graph):
     assert stamps[0] >= 0.0
 
 
+def test_the_capture_says_what_its_timestamps_count_from(idle_graph):
+    """For the microphone gate, which compares when a block was captured
+    with times it takes from the clock itself."""
+    clock = FakeClock(start=42.0)
+    capture = PipeWireCapture(
+        config=CaptureConfig(remote_enabled=False),
+        graph=FakeGraphSource(idle_graph),
+        launcher=FakeLauncher(script=b"\x01" * BLOCK_BYTES),
+        linker=None,
+        clock=clock,
+    )
+    assert capture.t0 == 42.0
+    clock.advance(3.0)
+    recorder = capture.recorders[MIC]
+    recorder.start()
+    capture.pump(MIC, recorder)
+
+    chunk = capture.queues[MIC].get(timeout=0)
+    assert capture.t0 + chunk.t_start == 45.0
+
+
+def _mic_only_capture(idle_graph, blocks: int = 3) -> PipeWireCapture:
+    return PipeWireCapture(
+        config=CaptureConfig(remote_enabled=False),
+        graph=FakeGraphSource(idle_graph),
+        launcher=FakeLauncher(script=b"\x01" * (BLOCK_BYTES * blocks)),
+        linker=None,
+        clock=FakeClock(),
+    )
+
+
+def test_an_observer_is_shown_each_chunk_before_it_is_queued(idle_graph):
+    """On the capture thread, so whoever watches a track hears of a block
+    whether or not that track's pump is alive to read it. The microphone
+    gate watches the call this way: an incoming direction that has died is
+    exactly when the original is playing raw from the loudspeakers."""
+    capture = _mic_only_capture(idle_graph)
+    queued_when_seen = []
+    seen = []
+
+    def observe(chunk):
+        seen.append(chunk)
+        queued_when_seen.append(capture.queues[MIC].accepted)
+
+    capture.observers[MIC] = observe
+    recorder = capture.recorders[MIC]
+    recorder.start()
+    capture.pump(MIC, recorder)
+
+    queued = [capture.queues[MIC].get(timeout=0) for _ in range(3)]
+    assert seen == queued
+    assert queued_when_seen == [0, 1, 2]
+
+
+def test_an_observer_sees_only_its_own_track(idle_graph):
+    capture = _mic_only_capture(idle_graph)
+    seen = []
+    capture.observers[REMOTE] = seen.append
+    recorder = capture.recorders[MIC]
+    recorder.start()
+    capture.pump(MIC, recorder)
+    assert seen == []
+
+
+def test_an_observer_that_raises_does_not_stop_the_capture(idle_graph, caplog):
+    """It is dropped and said so, once. A watcher's bug must not become a
+    track delivering nothing."""
+    capture = _mic_only_capture(idle_graph)
+    calls = []
+
+    def broken(chunk):
+        calls.append(chunk)
+        raise RuntimeError("boom")
+
+    capture.observers[MIC] = broken
+    recorder = capture.recorders[MIC]
+    recorder.start()
+    capture.pump(MIC, recorder)
+
+    assert capture.queues[MIC].accepted == 3
+    assert len(calls) == 1
+    assert MIC not in capture.observers
+    assert any("observer" in r.getMessage() for r in caplog.records)
+
+
 def test_pump_marks_a_track_dead_when_pw_record_exits(idle_graph):
     launcher = FakeLauncher(script=b"")
     capture = PipeWireCapture(

@@ -26,7 +26,7 @@ interpreter, which is answerable without a baseline.
 
 `sidetap_live/` is the application; see **Architecture** below.
 
-`tests/` holds **571 tests that run with no audio hardware, no network and no
+`tests/` holds **612 tests that run with no audio hardware, no network and no
 credentials** — every subprocess, socket and clock sits behind a `Protocol` in
 `ports.py`, with a real implementation in `adapters.py` and a fake in
 `tests/conftest.py`. Verify that property still holds with:
@@ -88,7 +88,7 @@ pw-cli --version                   # needs >= 0.3.60
 pw-dump | head                     # graph as JSON
 wpctl status                       # sinks/sources, incl. this program's nodes
 
-uv run pytest -q                                    # 571 tests, no audio/network/creds
+uv run pytest -q                                    # 612 tests, no audio/network/creds
 uvx ruff check .                                    # lint; CI runs this too
 uv run sidetap-live devices                         # run this MID-CALL, not before
 uv run sidetap-live doctor                          # environment checks
@@ -134,6 +134,8 @@ Both directions are the same `DirectionInterpreter`, instantiated twice.
                          echo   = true                v
       messenger input <-- sidetap_virtmic <-- loopback <-- sidetap_tts_sink
        (your real mic is never linked here, except while bypassed)
+       (--mic-gate: the recorder's blocks reach the interpreter as silence
+        while direction "in" is audible)
 ```
 
 **The echo asymmetry is a consequence of the duck policy, not a preference.**
@@ -175,6 +177,7 @@ code path.
 | `routing.py` | duck loopback lifecycle, re-route, journal, restore | ported |
 | `adapters.py` | the real ports — every subprocess on the audio path | ported |
 | `activity.py` | `SpeechActivity` observes speech; `OverlapWatch` | new |
+| `micgate.py` | `MicGate` — silence for the microphone while incoming sound is audible, behind `--mic-gate` | new |
 | `live.py` | `GeminiLiveSession` — the only module that talks to Gemini | new |
 | `interpreter.py` | `DirectionInterpreter` — lifecycle, rotation, send/receive | new |
 | `preroll.py` | `PreRoll` — bounded ring of recent capture | new |
@@ -238,7 +241,7 @@ preference and these are not.
   with nothing on screen explaining why.
 - **Third-party imports are lazy**, inside the function bodies that need them —
   `google.genai` in `live.py`, `cli.py` and `run.py`; `webrtcvad` in
-  `activity.py`. This is what lets 571 tests import the package with no
+  `activity.py`. This is what lets 612 tests import the package with no
   credentials configured at all.
 - **Every state transition happens on the pump thread; the receive thread only
   records.** `Closed` sets a flag, a handle is stored — and the pump acts on
@@ -263,7 +266,57 @@ preference and these are not.
   the audio stream. Handing a model that reasons over continuous audio a stream
   with the silence cut out changes what it hears. This is why the module is not
   called `vad.py` — the old name invites someone to reinstate gating, and
-  `test_it_is_not_a_gate` guards it.
+  `test_it_is_not_a_gate` guards it. `--mic-gate` is not an exception to
+  this and must not become one: it replaces whole blocks with silence of the
+  same length, before the interpreter, on what the call is doing and never on
+  what the detector thinks. The interpreter still sends exactly the bytes it
+  is handed.
+- **The microphone gate replaces, it never removes - and the detector must
+  not see what it replaced.** On loudspeakers the microphone hears the call:
+  23 to 30 dB down on the author's desk, depending on the tones
+  (2026-12-11), which is enough for the
+  translation to be translated back at the people who said it and for the
+  leak to keep OUT's session open and billed. Behind `--mic-gate`, while the
+  call or its translation is audible, `GatedMic` hands OUT's pump a block of
+  zeros in place of the microphone's, marked `held`. Five things about it
+  carry weight:
+  **A held block is never shown to `webrtcvad`** (`SpeechActivity.skip`).
+  Shown the zeros, it lowers its noise floor to nothing and then calls the
+  room itself speech once the microphone is back: 109 of 121 blocks after a
+  hold, against 13 of 121 with the held blocks kept from it (the same room
+  untouched: 20 of 209). Each of those wakes OUT, the bill the gate
+  was for. The zeros still go to the model and into the pre-roll, so a wake
+  after a hold replays silence and not the leak.
+  **Blocks are handed over one late.** The translation is no problem: the
+  playout writes it, so the gate is told ~0.4 s before it is heard. The
+  original it learns of from the call's capture, and the microphone ran only
+  65-95 ms behind a capture of the same sink - less than one block, so the
+  microphone's block can arrive before the call's block that reveals the
+  sound.
+  **A block is judged by when it was captured, not when a pump read it**
+  (`capture.t0 + chunk.t_start`), and the holds outlast what was measured:
+  the last leaked block arrived up to ~0.7 s after the playout's last write
+  and ~0.3 s after the call's last loud block, against `TRANSLATION_HOLD_S`
+  of 0.9 and `ORIGINAL_HOLD_S` of 0.5.
+  **Only IN's playout tells the gate, and the call is watched at the
+  capture, not in front of IN's pump** (`PipeWireCapture.observers`). OUT's
+  playout plays into the virtual microphone; held by its own output the
+  user could never finish a sentence. And an incoming direction that has
+  died is exactly when the original plays raw from the loudspeakers, so a
+  gate that learned of the call from IN's pump would stop with it.
+  **It fails open.** `MIC_GATE_PEAK` is 500, far above the first non-zero
+  sample, because what a messenger's stream carries between utterances is
+  unmeasured and a threshold under it would hold the microphone for the
+  whole call, on the direction with no raw path.
+  The price is half-duplex and is the user's to pay knowingly, so it is off
+  by default and the pane says `mic held`: nothing said while incoming sound
+  is audible reaches the other party, and a noise from anyone during the
+  user's sentence cuts a hole in it. Run against the room with test tones,
+  and with each hold 0.1 s shorter than it is now, 339 leaked 10 ms frames
+  in the raw microphone became none past the gate.
+  **No call has run with it**, and whether the model minds a microphone
+  that cuts in and out is unknown. `overlap` reads low under the gate: OUT's
+  detector is not shown the blocks in which both sides were talking.
 - **Queue depth is latency, so playout must drain near-silence — and must
   not accumulate while suppressed.** Measured on a real call
   (`docs/experiments/06-padding-separability.md`): against the probe's own
@@ -524,7 +577,9 @@ let either program's `doctor --repair` tear down the other's live duck.
   connection with `time_left` as the **string** `'50s'`, and overrunning that
   window is a 1008 abort.
 - **Headphones matter**, or your own speakers re-enter your microphone and get
-  translated back at the other party.
+  translated back at the other party. `--mic-gate` is the fallback for when
+  there are none, and it costs the right to interrupt; it knows only about
+  the call, so anything else the desktop plays still reaches the microphone.
 - **Wayland is irrelevant here** — audio capture needs no portal permission;
   that is a video-capture concern.
 - **A backlog is not visible in a 96-second test.** `docs/experiments/04-pacing.md`

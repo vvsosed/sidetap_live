@@ -226,6 +226,7 @@ class Playout:
         lag_cap_s: float = LAG_CAP_S,
         target_latency_s: float = TARGET_LATENCY_S,
         clock: Callable[[], float] | None = None,
+        on_speech: Callable[[], None] | None = None,
     ):
         self.direction = direction
         self._clock = clock or time.monotonic
@@ -251,6 +252,10 @@ class Playout:
         self.suppressed = False
         self._sink = sink
         self._duck = duck
+        # Called on this thread for each chunk of speech, before it is
+        # written. The microphone gate listens here: the write is where this
+        # thread blocks, and what is written is heard ~0.4 s later.
+        self._on_speech = on_speech
         self._lag_cap_s = lag_cap_s
         self._target_latency_s = target_latency_s
         self._logged_squelched_s = 0.0
@@ -485,6 +490,8 @@ class Playout:
         if speech:
             self._idle_ticks = 0
             self.spoken_s += CHUNK_MS / 1000
+            if self._on_speech is not None:
+                self._on_speech()
             if self._duck is not None:
                 self._duck.close()
         else:

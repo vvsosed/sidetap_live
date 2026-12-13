@@ -22,12 +22,14 @@ SPEECH = b"\x00\x40" * (BLOCK_BYTES // 2)
 SILENCE = b"\x00\x00" * (BLOCK_BYTES // 2)
 
 
-def build(*, echo=False, idle_suspend=True, speaking=True, duck=None, probe=None):
+def build(*, echo=False, idle_suspend=True, speaking=True, duck=None, probe=None,
+          detector=None):
     clock = FakeClock()
     sessions = FakeSessionFactory()
     metrics = Metrics()
     playout = Playout(Direction.IN, FakeAudioSink(), duck=duck)
-    detector = (lambda pcm: pcm == SPEECH) if speaking else None
+    if detector is None:
+        detector = (lambda pcm: pcm == SPEECH) if speaking else None
     interpreter = DirectionInterpreter(
         InterpreterConfig(
             direction=Direction.IN,
@@ -49,6 +51,38 @@ def build(*, echo=False, idle_suspend=True, speaking=True, duck=None, probe=None
 
 def block(pcm):
     return AudioChunk(track="remote", pcm=pcm, t_start=0.0)
+
+
+def held_block():
+    """What GatedMic hands over for a block the microphone gate silenced."""
+    return AudioChunk(track="mic", pcm=SILENCE, t_start=0.0, held=True)
+
+
+def test_a_block_the_gate_silenced_is_not_shown_to_the_detector():
+    """See SpeechActivity.skip: shown the zeros, the detector goes on to call
+    the room's own noise speech."""
+    shown = []
+
+    def detector(pcm):
+        shown.append(pcm)
+        return True
+
+    interpreter, sessions, _, _ = build(detector=detector)
+    interpreter.feed(block(SPEECH))
+    interpreter.feed(held_block())
+
+    assert shown == [SPEECH]
+    # And it is still sent: the model's stream has no hole in it.
+    assert bytes(sessions.sessions[0].sent) == SPEECH + SILENCE
+
+
+def test_a_held_block_does_not_wake_a_suspended_direction():
+    """Whatever the detector would have made of it. Waking on what the gate
+    silenced is the bill the gate exists to stop."""
+    interpreter, sessions, _, _ = build(detector=lambda pcm: True)
+    interpreter.feed(held_block())
+    assert interpreter.state is SessionState.SUSPENDED
+    assert sessions.opens == []
 
 
 def test_it_starts_suspended_and_sends_nothing():

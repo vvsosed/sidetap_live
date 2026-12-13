@@ -252,9 +252,20 @@ class SidetapLiveApp(App):
                 held_by = "bypass"
             elif direction is Direction.OUT and snapshot.muted_out:
                 held_by = "mute"
+            # --mic-gate, on the pane whose words it is withholding. Not
+            # under bypass: there the microphone is linked straight to the
+            # messenger and the gate is not in that path.
+            mic = (
+                "mic held   "
+                if direction is Direction.OUT
+                and snapshot.mic_held
+                and not snapshot.bypassed
+                else ""
+            )
             self.query_one(f"#stats-{suffix}", Static).update(
                 f"session {health_marker(state.session)} "
                 f"{format_state(state.session_state, held_by, text_only=state.text_only)}   "
+                f"{mic}"
                 f"backlog {format_lag(state.backlog_s)}   "
                 f"offset {format_lag(state.offset_s)}   "
                 f"rot {format_rotations(state.rotations, state.forced_rotations)}   "

@@ -1158,3 +1158,196 @@ def test_a_dead_direction_on_the_default_model_does_not_blame_the_model(
     session_args.model = MODEL
     said = _what_a_dead_direction_logs(session_args, fake_ports, caplog)
     assert "--model" not in said
+
+
+# ---------- --mic-gate ----------
+
+
+def _pump_queues(session, monkeypatch) -> dict:
+    """What start() hands each pump to read from, keyed "in" / "out"."""
+    spawned = []
+    monkeypatch.setattr(session, "_spawn", lambda target, args, name:
+                        spawned.append((name, args)))
+    session.setup()
+    # As in the pump-wiring tests above: the capture node never appears in a
+    # hand-built graph, and waiting for it is capture.start()'s own test.
+    monkeypatch.setattr(session.capture, "start", lambda: None)
+    session.start()
+    return {
+        name.removeprefix("pump-"): args[0]
+        for name, args in spawned if name.startswith("pump-")
+    }
+
+
+def _loud_call_block(t_start: float):
+    from sidetap_live.micgate import MIC_GATE_PEAK
+    from sidetap_live.types import BLOCK_BYTES, REMOTE, AudioChunk
+
+    pcm = MIC_GATE_PEAK.to_bytes(2, "little") * (BLOCK_BYTES // 2)
+    return AudioChunk(track=REMOTE, pcm=pcm, t_start=t_start)
+
+
+def _mic_block(t_start: float):
+    from sidetap_live.types import BLOCK_BYTES, MIC, AudioChunk
+
+    return AudioChunk(track=MIC, pcm=b"\x11" * BLOCK_BYTES, t_start=t_start)
+
+
+def test_without_the_gate_each_pump_reads_its_capture_queue_itself(
+    session_args, fake_ports, monkeypatch
+):
+    """Off by default, and off means nothing stands between capture and pump
+    and nothing watches the call."""
+    from sidetap_live.types import MIC, REMOTE
+
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        queues = _pump_queues(session, monkeypatch)
+        assert queues["in"] is session.capture.queues[REMOTE]
+        assert queues["out"] is session.capture.queues[MIC]
+        assert session.capture.observers == {}
+    finally:
+        session.shutdown()
+
+
+def test_with_the_gate_the_call_still_reaches_its_pump_untouched(
+    session_args, fake_ports, monkeypatch
+):
+    """The gate watches the call at the capture, not in front of IN's pump:
+    it has to go on working when that pump has stopped."""
+    from sidetap_live.types import REMOTE
+
+    session_args.mic_gate = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        queues = _pump_queues(session, monkeypatch)
+        assert queues["in"] is session.capture.queues[REMOTE]
+    finally:
+        session.shutdown()
+
+
+def test_with_the_gate_the_call_being_audible_silences_the_microphone(
+    session_args, fake_ports, monkeypatch
+):
+    from sidetap_live.types import BLOCK_BYTES, MIC, REMOTE
+
+    session_args.mic_gate = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        queues = _pump_queues(session, monkeypatch)
+        # What the capture thread does with each block of the call.
+        session.capture.observers[REMOTE](_loud_call_block(1.0))
+
+        session.capture.queues[MIC].put(_mic_block(1.0))
+        session.capture.queues[MIC].put(_mic_block(1.1))
+        heard = queues["out"].get(timeout=0)
+
+        assert heard.held is True
+        assert heard.pcm == bytes(BLOCK_BYTES)
+    finally:
+        session.shutdown()
+
+
+def test_with_the_gate_the_translation_being_played_silences_the_microphone(
+    session_args, fake_ports, monkeypatch
+):
+    from sidetap_live.playout import CHUNK_BYTES
+    from sidetap_live.types import MIC
+
+    session_args.mic_gate = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        queues = _pump_queues(session, monkeypatch)
+        playout = session.playouts[Direction.IN]
+        playout.submit(b"\x00\x40" * (CHUNK_BYTES // 2))
+        assert playout.tick() is True
+
+        session.capture.queues[MIC].put(_mic_block(0.0))
+        session.capture.queues[MIC].put(_mic_block(0.1))
+        assert queues["out"].get(timeout=0).held is True
+    finally:
+        session.shutdown()
+
+
+def test_what_is_played_to_the_other_party_does_not_silence_the_microphone(
+    session_args, fake_ports, monkeypatch
+):
+    """OUT's playout goes to the virtual microphone, not the loudspeakers:
+    held by its own output, the user could never finish a sentence."""
+    from sidetap_live.playout import CHUNK_BYTES
+    from sidetap_live.types import MIC
+
+    session_args.mic_gate = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        queues = _pump_queues(session, monkeypatch)
+        playout = session.playouts[Direction.OUT]
+        playout.submit(b"\x00\x40" * (CHUNK_BYTES // 2))
+        assert playout.tick() is True
+
+        first = _mic_block(0.0)
+        session.capture.queues[MIC].put(first)
+        session.capture.queues[MIC].put(_mic_block(0.1))
+        assert queues["out"].get(timeout=0) is first
+    finally:
+        session.shutdown()
+
+
+def test_a_held_microphone_is_published_for_the_pane(
+    session_args, fake_ports, monkeypatch
+):
+    from sidetap_live.micgate import ORIGINAL_HOLD_S
+    from sidetap_live.types import MIC, REMOTE
+
+    session_args.mic_gate = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        queues = _pump_queues(session, monkeypatch)
+        session.capture.observers[REMOTE](_loud_call_block(1.0))
+        after = 1.0 + ORIGINAL_HOLD_S
+        for t_start in (1.0, after, after + 0.1):
+            session.capture.queues[MIC].put(_mic_block(t_start))
+
+        queues["out"].get(timeout=0)
+        assert session.metrics.snapshot().mic_held is True
+        queues["out"].get(timeout=0)
+        assert session.metrics.snapshot().mic_held is False
+    finally:
+        session.shutdown()
+
+
+def test_the_log_says_the_gate_is_on_and_how_much_it_held(
+    session_args, fake_ports, monkeypatch, caplog
+):
+    """Under the TUI the log is the only record of why the other party heard
+    nothing of a sentence."""
+    from sidetap_live.types import MIC, REMOTE
+
+    session_args.mic_gate = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    with caplog.at_level(logging.INFO):
+        try:
+            queues = _pump_queues(session, monkeypatch)
+            session.capture.observers[REMOTE](_loud_call_block(1.0))
+            for t_start in (1.0, 1.1, 5.0, 5.1):
+                session.capture.queues[MIC].put(_mic_block(t_start))
+            for _ in range(3):
+                queues["out"].get(timeout=0)
+        finally:
+            session.shutdown()
+
+    said = [r.getMessage() for r in caplog.records if "mic gate" in r.getMessage()]
+    assert any("on" in line for line in said), said
+    assert any("0.2 s of 0.3 s" in line for line in said), said
+
+
+def test_a_call_without_the_gate_says_nothing_about_one(
+    session_args, fake_ports, monkeypatch, caplog
+):
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    with caplog.at_level(logging.INFO):
+        try:
+            _pump_queues(session, monkeypatch)
+        finally:
+            session.shutdown()
+    assert not [r for r in caplog.records if "mic gate" in r.getMessage()]
