@@ -703,7 +703,115 @@ def test_the_help_says_what_the_microphone_gate_costs():
     assert "headphones" in action.help
 
 
+def test_the_call_is_not_recorded_unless_asked_for():
+    """It keeps other people's voices on disk. That is never a default."""
+    assert parse().record_in is False
+    assert parse("--record-in").record_in is True
+
+
+def test_the_help_says_what_recording_keeps_and_where():
+    run_parser = build_parser()._subparsers._group_actions[0].choices["run"]
+    action = next(a for a in run_parser._actions if a.dest == "record_in")
+    assert "<session>.in.wav" in action.help
+    assert "voices" in action.help
+    assert "MB" in action.help
+
+
 def test_the_help_says_what_translating_through_bypass_costs():
     run_parser = build_parser()._subparsers._group_actions[0].choices["run"]
     action = next(a for a in run_parser._actions if a.dest == "translate_in_bypass")
     assert "text" in action.help and "$" in action.help
+
+
+# ---------- --label-speakers and the label command ----------
+
+
+def test_nothing_is_uploaded_after_a_call_unless_asked_for():
+    assert parse().label_speakers is False
+    assert parse("--record-in").label_speakers is False
+    assert parse("--label-speakers").label_speakers is True
+
+
+def test_the_help_says_labelling_sends_their_voices_to_google():
+    run_parser = build_parser()._subparsers._group_actions[0].choices["run"]
+    action = next(a for a in run_parser._actions if a.dest == "label_speakers")
+    for needed in ("Google", "voices", "deleted", "cents an hour"):
+        assert needed in action.help, needed
+
+
+class _Labeller:
+    def __init__(self, error=None):
+        self.error, self.seen = error, []
+
+    def transcribe(self, wav):
+        from sidetap_live.ports import SpeakerTurn, TranscribedAudio
+
+        self.seen.append(wav)
+        if self.error:
+            raise self.error
+        return TranscribedAudio(turns=[SpeakerTurn("spk:0", "Hello.")], usd=0.11)
+
+
+def _finished_session(tmp_path):
+    import wave
+
+    (tmp_path / "s.jsonl").write_text(
+        '{"meta": {"model": "m"}}\n'
+        '{"t": 1.0, "direction": "in", "kind": "source", "text": " Hello."}\n'
+    )
+    with wave.open(str(tmp_path / "s.in.wav"), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16_000)
+        wav.writeframes(b"\x00\x10" * 32_000)
+    (tmp_path / "s.original.md").write_text("live text")
+    return tmp_path / "s.in.wav"
+
+
+def test_label_rewrites_the_original_of_a_finished_session(tmp_path, capsys):
+    recording = _finished_session(tmp_path)
+    assert main(["label", str(recording)], transcriber=_Labeller()) == 0
+    assert "**Speaker 1** _00:00:01_" in (tmp_path / "s.original.md").read_text()
+    printed = capsys.readouterr().out
+    assert "s.original.md" in printed and "$0.11" in printed
+
+
+def test_label_fails_in_one_line_and_keeps_the_file(tmp_path, capsys):
+    from sidetap_live.ports import TranscriptionError
+
+    recording = _finished_session(tmp_path)
+    code = main(["label", str(recording)], transcriber=_Labeller(TranscriptionError("no quota")))
+    assert code == 1
+    assert "no quota" in capsys.readouterr().err
+    assert (tmp_path / "s.original.md").read_text() == "live text"
+
+
+def test_label_does_not_look_at_the_audio_graph(tmp_path):
+    """It is for after the call, on a machine where PipeWire may be gone."""
+    class Broken:
+        def snapshot(self):
+            raise AssertionError("label read the graph")
+
+    assert main(["label", str(_finished_session(tmp_path))], graph=Broken(),
+                transcriber=_Labeller()) == 0
+
+
+def test_closing_the_terminal_reaches_the_label_command(tmp_path):
+    """Killed outright, it would leave the recording on Google's server."""
+    import signal
+
+    kinds = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    before = [signal.getsignal(s) for s in kinds]
+    seen = []
+
+    class Watching(_Labeller):
+        def transcribe(self, wav):
+            seen.extend(signal.getsignal(s) for s in kinds)
+            return super().transcribe(wav)
+
+    try:
+        assert main(["label", str(_finished_session(tmp_path))], transcriber=Watching()) == 0
+    finally:
+        for kind, handler in zip(kinds, before, strict=True):
+            signal.signal(kind, handler)
+    assert seen == [signal.default_int_handler] * 3

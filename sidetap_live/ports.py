@@ -11,6 +11,7 @@ import threading
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import BinaryIO, Protocol, runtime_checkable
 
 from .graph import PwGraph
@@ -165,4 +166,33 @@ class SessionFactory(Protocol):
         self, target_lang: str, *, echo: bool, handle: str | None = None
     ) -> InterpreterSession:
         """`handle` resumes a previous session; None starts a fresh one."""
+        ...
+
+
+@dataclass(frozen=True)
+class SpeakerTurn:
+    """One stretch by one voice. `speaker` is the model's own label, good
+    only within the request it came from, or None where it gave none."""
+
+    speaker: str | None
+    text: str
+
+
+@dataclass(frozen=True)
+class TranscribedAudio:
+    turns: Sequence[SpeakerTurn]
+    usd: float
+
+
+class TranscriptionError(RuntimeError):
+    """No speaker labels, and why, in words for the user."""
+
+
+@runtime_checkable
+class Transcriber(Protocol):
+    def transcribe(self, wav: Path) -> TranscribedAudio:
+        """One recording, whole, to turns in the order they were spoken.
+
+        Blocks for as long as the upload and the model take. Raises
+        TranscriptionError."""
         ...

@@ -9,6 +9,7 @@ import time
 
 from .activity import OverlapWatch, SpeechActivity, webrtc_detector
 from .adapters import PwCatSink, PwLoopbackFactory, WpctlVolumeControl
+from .callwav import CallWav
 from .capture import CaptureConfig, CaptureError, PipeWireCapture
 from .cost import Rates
 from .interpreter import DirectionInterpreter, InterpreterConfig
@@ -123,6 +124,8 @@ class Session:
         # between a capture queue and its pump.
         self.mic_gate: MicGate | None = None
         self._gated_mic: GatedMic | None = None
+        # --record-in. None without the flag, and then no audio is kept.
+        self.recording: CallWav | None = None
 
     def setup(self) -> None:
         args = self._args
@@ -309,15 +312,43 @@ class Session:
             clock=self._clock,
         )
 
+        # getattr, as with `context`. Made here and not in start(): a file
+        # that cannot be created is a reason not to start, said on screen,
+        # where a meeting recorded to nowhere is found out when it is over.
+        # After the capture, whose clock its blocks are stamped on: that
+        # clock starts later than the transcript's, and the difference is
+        # what puts a second of the file on the same second of the
+        # transcript.
+        labelling = getattr(args, "label_speakers", False)
+        if getattr(args, "record_in", False) or labelling:
+            self.recording = CallWav(
+                self.transcript.jsonl_path.with_suffix(".in.wav"),
+                offset_s=self.capture.t0 - session_t0,
+            )
+            log.info(
+                "recording: what the other side says is being saved to %s. "
+                "It holds their voices, and %s.",
+                self.recording.path,
+                "it is sent to Google to label the speakers once the call "
+                "is over" if labelling else "nothing uploads it",
+            )
+
     def start(self) -> None:
         if self.mic_gate is not None:
             # On the capture thread, before the block is queued: the gate
             # must go on hearing the call if IN's pump has stopped, which is
             # when the original plays raw from the loudspeakers.
             gate, origin = self.mic_gate, self.capture.t0
-            self.capture.observers[Direction.IN.track] = (
-                lambda chunk: gate.note_original(chunk.pcm, origin + chunk.t_start)
+            self.capture.observe(
+                Direction.IN.track,
+                lambda chunk: gate.note_original(chunk.pcm, origin + chunk.t_start),
             )
+        if self.recording is not None:
+            # At the capture for the gate's reason and one more: a pump that
+            # falls behind drops blocks from its queue, and the recording
+            # must not have those holes.
+            self.capture.observe(Direction.IN.track, self.recording.note)
+            self.recording.start()
         self.capture.start()
         # A stream that restarts mid-call must be routed through the duck.
         self._spawn(self.router.run, (self.stop,), "routing-watch")
@@ -675,6 +706,14 @@ class Session:
                     self._probe.close()
                 except Exception:
                     log.exception("could not write the audio probe")
+            if self.recording is not None:
+                # After the capture has stopped, so nothing more is coming,
+                # and after the graph is back: it waits for the disk, though
+                # never for long. Wrapped like the transcript.
+                try:
+                    self.recording.close()
+                except Exception:
+                    log.exception("could not finish the recording")
             if self._gated_mic is not None:
                 # The only record of how much of the user's side the gate
                 # withheld: under the TUI nobody saw `mic held` come and go.
@@ -686,7 +725,7 @@ class Session:
 
 
 def run_session(args, *, graph, launcher, linker, clock, sessions=None,
-                session=None) -> int:
+                session=None, transcriber=None) -> int:
     session_obj = Session(
         args, graph, launcher, linker, clock, sessions, session_name=session,
     )
@@ -720,12 +759,83 @@ def run_session(args, *, graph, launcher, linker, clock, sessions=None,
     finally:
         session_obj.shutdown()
 
+    print(exit_summary(session_obj))
+    if getattr(args, "label_speakers", False) and session_obj.recording is not None:
+        label_speakers(session_obj, transcriber, clock)
+    return 0
+
+
+def label_speakers(session_obj: Session, transcriber, clock) -> None:
+    """The step after the call, behind --label-speakers.
+
+    Everything is saved and the graph is given back before it starts, so
+    nothing it does can cost more than the labels: it reports and returns.
+    """
+    from .speakers import label_session, session_stem
+
+    def tell(message: str) -> None:
+        # Both: under the TUI the log is a file nobody is watching, and the
+        # terminal is gone by the time anyone asks what happened.
+        log.info("speakers: %s", message)
+        print(f"Speaker labels: {message}")
+
+    recording = session_obj.recording.path
+    # During the call the handler only sets a flag for the pipeline to read.
+    # The pipeline is gone, and an upload can crawl.
+    raise_on_signals()
+    print()
+    try:
+        if transcriber is None:
+            from .transcribe import build
+
+            transcriber = build(clock, tell)
+        done = label_session(
+            session_stem(recording), transcriber,
+            say=lambda what: tell(f"{what} (Ctrl-C to skip)"),
+        )
+    except (Exception, KeyboardInterrupt) as exc:
+        why = "skipped" if isinstance(exc, KeyboardInterrupt) else f"not added: {exc}"
+        tell(f"{why}. The transcript is as the live model wrote it. To try again:")
+        print(f"  sidetap-live label {recording}")
+        return
+    tell(describe_labels(done))
+
+
+def raise_on_signals() -> None:
+    """Ctrl-C, kill and a closed terminal all raise KeyboardInterrupt.
+
+    Dying of one outright would skip the `finally` that takes the recording
+    off Google's server. One that is being ignored stays so: that is nohup.
+    """
+    for kind in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(kind) is not signal.SIG_IGN:
+            signal.signal(kind, signal.default_int_handler)
+
+
+def describe_labels(done) -> str:
+    voices = f"{done.speakers} voice{'s' if done.speakers != 1 else ''} told apart"
+    if done.parts > 1:
+        voices = f"up to {voices} in each of {done.parts} parts"
+    short = ""
+    if done.unlabelled:
+        short = (
+            ". There are no labels for part of the call: the live model's text "
+            "is there instead, and the file says where"
+        )
+    return f"{voices}, about ${done.usd:.2f}, in {done.path}{short}"
+
+
+def exit_summary(session_obj: Session) -> str:
+    """What is printed once the call is over: the files it left."""
     saved = [
         session_obj.transcript.jsonl_path,
         session_obj.transcript.md_path,
         session_obj.transcript.original_path,
         session_obj.transcript.translated_path,
     ]
+    recording = session_obj.recording
+    if recording is not None:
+        saved.append(recording.path)
     # Named only when it exists, but named: a diagnostic the user cannot find
     # is a diagnostic they will not send.
     if session_obj._probe is not None:
@@ -733,10 +843,12 @@ def run_session(args, *, graph, launcher, linker, clock, sessions=None,
     log_path = session_obj.transcript.jsonl_path.with_suffix(".log")
     if log_path.exists():
         saved.append(log_path)
-    print("\nSaved:")
-    for path in saved:
-        print(f"  {path}")
-    return 0
+    lines = ["", "Saved:", *(f"  {path}" for path in saved)]
+    if recording is not None and recording.problem:
+        # Here and not only in the log: under the TUI the log is a file
+        # nobody was watching, and this is the screen the user is left with.
+        lines += ["", f"The recording is incomplete: {recording.problem}."]
+    return "\n".join(lines)
 
 
 def _run_headless(session: Session) -> None:

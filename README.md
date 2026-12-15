@@ -155,6 +155,8 @@ uv run sidetap-live run \
 | `--target-latency` | queue depth above which the model's keep-alive padding is discarded (default 1.0). Queue depth is the delay you hear. Lower it for a shorter delay; raise it if pauses between sentences sound clipped. Must be below `--lag-cap` |
 | `--probe-audio` | diagnostic: record every output chunk's per-frame energy to `<session>.audio-probe.jsonl`, with the model's own signal for when it is speaking. Analyse with `scripts/analyse_audio_probe.py`. Energies and timings only, no audio or text |
 | `--out` | transcript directory (default `transcripts/`) |
+| `--record-in` | save what the other side says to `<session>.in.wav`, beside the transcript — see [Keeping the call's audio](#keeping-the-calls-audio). Off by default: it holds other people's voices |
+| `--label-speakers` | once the call is over, say who spoke in `.original.md` — see [Who said what](#who-said-what). Records as `--record-in` does, and **sends that recording to Google**. Off by default |
 | `--latency` | PipeWire stream latency, default `100ms`. The capture block size is fixed at 100 ms regardless |
 | `--no-tui` | plain console logging, useful over SSH. Reports DEAD AIR, NO AUDIO, OUTPUT STALLING, SINK STALLED, DUCK FAILING and the server's own reason for refusing a session to the log, so none of them needs the dashboard — and it is the only path that sounds the dead-air earcon |
 | `-v` | debug logging, including every drain of keep-alive padding |
@@ -386,9 +388,9 @@ over anything:**
   ordinary echo a messenger's own echo cancellation is there for.
 
 The log ends with how much of your microphone was silenced. Run against a
-real room with test tones, nothing got past it; **no call has been made with
-it yet**, so whether the model minds a microphone that cuts in and out is
-not known.
+real room with test tones, nothing got past it. On the one call made with it,
+muted throughout, it held the microphone for 92% of the time, so whether the
+model minds a microphone that cuts in and out is still not known.
 
 ## Output
 
@@ -411,7 +413,8 @@ Markdown files share block boundaries and timestamps: `.original.md` and
 A fifth file, `<session>.log`, shares the stem and is written as the call
 runs — that is the one to grep afterwards for a rotation, a bypass, or a
 session the server refused. `--probe-audio` adds a sixth,
-`<session>.audio-probe.jsonl`.
+`<session>.audio-probe.jsonl`, and `--record-in` or `--label-speakers` adds
+`<session>.in.wav`.
 
 The `.jsonl` is flushed per event, so an unclean exit still leaves everything
 up to that moment on disk. The Markdown is rendered at close, and nothing
@@ -424,6 +427,72 @@ events, not source/target pairs.** The model emits no turn boundary at all —
 drift relative to each other and any pairing would be invented rather than
 observed. The Markdown joins consecutive fragments into paragraphs for
 readability; the JSONL keeps every fragment exactly as it arrived.
+
+### Keeping the call's audio
+
+`--record-in` saves what the other side says to `<session>.in.wav`. Nothing
+else in this program keeps audio, and nothing uploads this file. It is for
+work after the call that the live model cannot do, telling the remote
+speakers apart first of all: see [Who said what](#who-said-what).
+
+- **What is in it.** The audio the incoming direction is given: 16 kHz mono,
+  every remote voice the messenger mixed into one stream, for the whole
+  call, bypass and mute included. Not your microphone and not the
+  translation.
+- **Its times follow the transcript's.** Second 600 of the file is
+  `00:10:00` in the transcript. Where no audio arrived the file holds
+  silence in its place, so it never falls more than half a second behind.
+  It can run ahead: a sound card a little fast against the system clock
+  delivers more than a second of audio a second, and nothing is cut out of
+  the recording to correct that. At 300 parts per million that is a second
+  an hour. The log says how far it got.
+- **About 115 MB an hour**, uncompressed, kept until you delete it.
+  `transcripts/` is git-ignored.
+- **It cannot slow the call.** If the disk stalls or fills, the recording
+  loses audio and the call goes on. The summary printed at exit then says
+  the file is incomplete, and why.
+- **It leaves 100 MB of the disk free** for the transcript, most of which is
+  written when the call ends. With less than that it does not start, and it
+  stops when the disk gets there.
+- **A crash keeps the file**, less its last second or so.
+
+**It holds other people's voices.** Whether they have to be told, or asked,
+depends on where you and they are. That is yours to know before you use it.
+
+One call has been recorded with it, 22 minutes: nothing lost, no silence put
+in, never ahead of its clock, and in step with the transcript from start to end.
+
+### Who said what
+
+The live model writes everything the other side says under `**Them**`. With
+`--label-speakers`, once the call is over the recording goes to
+`gemini-3.5-transcribe`, which tells voices apart, and `<session>.original.md`
+is rewritten with `**Speaker 1**`, `**Speaker 2**` and so on. For a call
+already recorded with `--record-in`:
+
+```bash
+uv run sidetap-live label transcripts/<session>.in.wav
+```
+
+- **It sends their voices to Google** and deletes the upload as soon as the
+  answer is back, after Ctrl-C or a closed terminal too. If it cannot be
+  deleted, it says so.
+- **About 30 cents an hour of call**, by Google's price list, each time it is
+  run. 22 minutes took 13 s to answer, after the upload.
+- **Only `.original.md` changes.** Its words for the other side are then this
+  model's and not the live one's. Your own words and the other files stay the
+  live model's, and the times are worked out from the live transcript. Its paragraphs are then one per turn, so they
+  no longer line up block for block with `.translated.md`; the times do.
+- **The labels can be wrong.** On the one call it has run on, four people
+  spoke and it told three apart, with a fourth number for two words. Google
+  calls three or more speakers experimental.
+- **A call over 29 minutes goes up in parts**, cut in a pause, and the
+  speaker numbers start again in each. The file says where.
+- **Nothing the live model wrote drops out.** Where the recording has a hole or
+  ended early, or a part came back empty, its text stays under `**Them**`, and
+  the file and the summary say that there are no labels there.
+- **If it fails, the transcript is as it was**, and the command to try again
+  is printed.
 
 ## Cost
 
@@ -480,7 +549,7 @@ Real, current limitations — not aspirational TODOs.
   ru↔en Teams calls, and three of this program's worst bugs passed every
   offline test and showed up only on one. What those calls did not cover is
   `docs/manual-smoke.md`, worked through as a checklist: fifteen items, every
-  one of them something the 612 automated tests structurally cannot reach, and
+  one of them something the 755 automated tests structurally cannot reach, and
   a list at its end of changes no run has exercised yet.
 
 ## More detail
