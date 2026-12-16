@@ -36,12 +36,13 @@ INSTALL_HINT = (
 MIN_PW_VERSION = (0, 3, 60)
 STDERR_TAIL_BYTES = 8192
 LINK_TIMEOUT_S = 5
-# Short because it runs on the playout thread, which also feeds pw-cat: a
-# stall freezes audio output. Better to give up on the duck than glitch.
-VOLUME_TIMEOUT_S = 0.3
+# wpctl answers in about 8 ms. This was 0.3 while it ran on the playout thread,
+# where waiting froze the translation; on the duck's own thread a command that
+# is only slow is better waited for than killed and sent again.
+VOLUME_TIMEOUT_S = 1.0
 # Seconds between warnings about a wpctl call that failed or did not finish.
-# The duck retries on the next speech tick, 20 ms later, so an unlimited
-# warning is fifty lines a second for as long as the fault lasts.
+# The duck retries every DUCK_RETRY_S, so an unlimited warning is ten lines a
+# second for as long as the fault lasts.
 VOLUME_WARN_EVERY_S = 5.0
 
 
@@ -326,8 +327,8 @@ class WpctlVolumeControl:
     def set_volume(self, object_id: int, fraction: float) -> bool:
         """Returns False rather than raising.
 
-        This runs in the playout loop, where a raise would kill playout over a
-        node that momentarily went away. `object_id` is object.id, not
+        A node that momentarily went away is an ordinary failure here, and the
+        duck tries again. `object_id` is object.id, not
         object.serial.
         """
         try:

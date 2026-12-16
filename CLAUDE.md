@@ -26,7 +26,7 @@ interpreter, which is answerable without a baseline.
 
 `sidetap_live/` is the application; see **Architecture** below.
 
-`tests/` holds **755 tests that run with no audio hardware, no network and no
+`tests/` holds **766 tests that run with no audio hardware, no network and no
 credentials** — every subprocess, socket and clock sits behind a `Protocol` in
 `ports.py`, with a real implementation in `adapters.py` and a fake in
 `tests/conftest.py`. Verify that property still holds with:
@@ -90,7 +90,7 @@ pw-cli --version                   # needs >= 0.3.60
 pw-dump | head                     # graph as JSON
 wpctl status                       # sinks/sources, incl. this program's nodes
 
-uv run pytest -q                                    # 755 tests, no audio/network/creds
+uv run pytest -q                                    # 766 tests, no audio/network/creds
 uvx ruff check .                                    # lint; CI runs this too
 uv run sidetap-live devices                         # run this MID-CALL, not before
 uv run sidetap-live doctor                          # environment checks
@@ -157,8 +157,8 @@ foundation, the asyncio island is confined inside `live.py`: each
 **synchronous** `InterpreterSession` Protocol outward.
 
 Per direction: a capture thread (`capture.py`), an interpreter pump thread, a
-receive thread per live session, and a playout thread. Two more run
-session-wide: the routing watcher and the capture health poller — the latter
+receive thread per live session, and a playout thread, which for IN starts one
+more for the duck. Two more run session-wide: the routing watcher and the capture health poller — the latter
 also samples `overlap_pct`, because that is a property of the two tracks
 together and neither pump can see the other.
 
@@ -247,7 +247,7 @@ preference and these are not.
   with nothing on screen explaining why.
 - **Third-party imports are lazy**, inside the function bodies that need them —
   `google.genai` in `live.py`, `transcribe.py`, `cli.py` and `run.py`; `webrtcvad` in
-  `activity.py`. This is what lets 755 tests import the package with no
+  `activity.py`. This is what lets 766 tests import the package with no
   credentials configured at all.
 - **Every state transition happens on the pump thread; the receive thread only
   records.** `Closed` sets a flag, a handle is stored — and the pump acts on
@@ -593,7 +593,9 @@ preference and these are not.
   and reports past `SINK_STALL_S` as `SINK STALLED`; the same pass publishes
   the duck's counters as `DUCK FAILING`, since a failed `wpctl` used to fail
   in silence, and with `--probe-audio` writes a playout-side record once a
-  second. **Neither has fired on a real call.** They were built for the
+  second. **`SINK STALLED` has not fired on a real call; the duck has failed on
+  one**, 2026-12-16, and it was that record that showed what it did to the
+  translation. They were built for the
   2026-10-15 report of translation stopping after bypass, which the
   2026-10-16 probe showed was `SUPPRESSED_SUSPEND_S` doing its job: twelve
   bypasses, every suspend 30.0 s after `bypass engaged`, longest write block
@@ -641,9 +643,26 @@ preference and these are not.
   failure prints to stderr and returns 1, which left a **zero-byte log file**
   and the explanation on a terminal the next run clears — four of the thirteen
   runs on 2026-10-12. `cli._log_startup_failure` writes it to the log too.
-- **The duck defaults open and fails open.** `DuckControl.close()` flips its
-  flag only on a *successful* `wpctl` call, and `Playout.run()`'s `finally`
-  opens it unconditionally. A duck stuck **closed** silences the person you are
+- **The duck defaults open and fails open, and the playout thread never waits
+  for it.** `close()` and `open()` record what is wanted and return; a thread
+  of the duck's own runs `wpctl`, retries every `DUCK_RETRY_S` until the last
+  wish is carried out, and skips any wish that was overtaken. `tick()` used to
+  run it, and on 2026-12-16 a `wpctl` that hung for 11 s (66 failures on that
+  call, one on the call before) was killed after 0.3 s, once for every 20 ms
+  chunk: the translation came out at 3 chunks a second and not 50, with
+  10.6 s of it queued, until the user pressed bypass and lost that. With a
+  stand-in that hangs for 3 s, 9 of 150 chunks were played before and 149
+  after. Why it hung is unknown: it answers in 8 ms, and nothing in the
+  journal fits. `VOLUME_TIMEOUT_S` went from 0.3 to 1.0 with it, because the
+  short one was there for the playout thread.
+  **A command that failed may have worked.** One killed for taking too long can
+  have reached the server first, so after any failure `_sure` is False and the
+  next wish is sent even if it is the state last confirmed. Before, a failed
+  close was taken for "still open" and `open()` sent nothing. `_closed` flips
+  only on a *successful* call, and `Playout.run()`'s `finally` opens the duck
+  unconditionally: `finish()` ends the thread, for at most `DUCK_JOIN_S`, and
+  sends the last open itself. Without a running thread the caller runs the
+  command, which is what a bypass after playout has ended relies on. A duck stuck **closed** silences the person you are
   talking to and leaves them speaking to nobody, which is worse than this
   program not working at all.
 - **Journal before you touch the graph, and fsync it.** `Router` writes every

@@ -1,7 +1,10 @@
+import time
+
 import pytest
 
 from sidetap_live.playout import (
     CHUNK_BYTES,
+    DUCK_RETRY_S,
     DuckControl,
     find_silence_boundary,
     has_speech,
@@ -776,3 +779,223 @@ def test_the_duck_counts_transitions_and_failures():
     # Already open: neither a transition nor a failure.
     duck.open()
     assert (duck.transitions, duck.failures) == (2, 1)
+
+
+# ---------- the duck has a thread of its own ----------
+#
+# wpctl ran on the playout thread. On 2026-12-16 it hung for 11 s, 0.3 s at a
+# time, and the translation came out at 3 chunks a second instead of 50.
+
+
+class _SlowVolume:
+    """Blocks in set_volume until released, like a wpctl that hangs."""
+
+    def __init__(self, *outcomes):
+        self.calls = []
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._outcomes = list(outcomes)
+
+    def set_volume(self, object_id, fraction):
+        self.calls.append(fraction)
+        self.entered.set()
+        self.release.wait(5)
+        outcome = self._outcomes.pop(0) if self._outcomes else True
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class _PacedSink(FakeAudioSink):
+    """Takes a moment over each chunk, as pw-cat does, so that the loop does
+    not fill the list with silence."""
+
+    def write(self, pcm):
+        time.sleep(0.001)
+        super().write(pcm)
+
+
+def _until(condition, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "did not happen in time"
+        time.sleep(0.002)
+
+
+@pytest.fixture
+def started():
+    """Ducks with their thread running, finished whatever the test does."""
+    ducks = []
+
+    def start(volume, **kwargs):
+        duck = DuckControl(volume, **{"object_id": 7, **kwargs})
+        ducks.append((duck, volume))
+        duck.start()
+        return duck
+
+    yield start
+    for duck, volume in ducks:
+        if hasattr(volume, "release"):
+            volume.release.set()
+        duck.finish()
+
+
+def test_a_volume_command_that_hangs_does_not_hold_up_the_translation():
+    volume, sink = _SlowVolume(), _PacedSink()
+    playout = Playout(Direction.IN, sink, duck=DuckControl(volume, object_id=7))
+    playout.submit(SPEECH * 50)
+    stop = threading.Event()
+    thread = threading.Thread(target=playout.run, args=(stop,), daemon=True)
+    thread.start()
+    try:
+        assert volume.entered.wait(2)
+        _until(lambda: sink.chunks.count(SPEECH) == 50)
+        assert volume.calls == [0.0], "still inside the first command"
+    finally:
+        volume.release.set()
+        stop.set()
+        thread.join(3)
+    assert not thread.is_alive()
+
+
+def test_only_the_latest_wish_is_carried_out_after_a_hang(started):
+    volume = _SlowVolume()
+    duck = started(volume)
+    duck.close()
+    assert volume.entered.wait(2)
+    for _ in range(5):
+        duck.open()
+        duck.close()
+    duck.open()
+    volume.release.set()
+    _until(lambda: duck.is_open and len(volume.calls) == 2)
+    assert volume.calls == [0.0, 1.0]
+
+
+def test_a_failed_try_is_repeated_without_being_asked_again(started):
+    """The playout asks on every tick, but not once it is suppressed or the
+    sink is stuck."""
+    volume = _SlowVolume(False, False, True)
+    volume.release.set()
+    duck = started(volume)
+    duck.close()
+    _until(lambda: not duck.is_open)
+    assert volume.calls == [0.0, 0.0, 0.0]
+    assert (duck.transitions, duck.failures, duck.failing) == (1, 2, False)
+
+
+def test_a_command_that_fails_at_once_is_not_repeated_in_a_tight_loop(started):
+    volume = FakeVolumeControl(ok=False)
+    duck = started(volume)
+    duck.close()
+    time.sleep(DUCK_RETRY_S * 3.5)
+    assert 2 <= len(volume.calls) <= 5
+
+
+def test_a_duck_that_registers_late_is_closed_without_being_asked_again(started):
+    ids = [None]
+    volume = FakeVolumeControl()
+    duck = started(volume, object_id=lambda: ids[0])
+    duck.close()
+    time.sleep(0.02)
+    assert volume.calls == [] and duck.failures == 0
+    ids[0] = 42
+    _until(lambda: volume.calls == [(42, 0.0)])
+
+
+def test_an_error_does_not_end_the_duck_thread(started, caplog):
+    """Dead, it would leave the duck wherever it was for the whole call."""
+    volume = _SlowVolume(RuntimeError("boom"), RuntimeError("boom"), True, True)
+    volume.release.set()
+    duck = started(volume)
+    duck.close()
+    _until(lambda: not duck.is_open)
+    assert duck.failures == 2
+    assert caplog.text.count("Traceback") == 1
+    duck.open()
+    _until(lambda: duck.is_open)
+
+
+def test_a_close_that_failed_may_have_worked_so_open_is_still_sent():
+    """A wpctl killed for taking too long can have reached the server first.
+    Taken for "still open", nothing would ever unmute the other side."""
+    volume = FakeVolumeControl(ok=False)
+    duck = DuckControl(volume, object_id=7)
+    duck.close()
+    volume.ok = True
+    duck.open()
+    assert volume.calls == [(7, 0.0), (7, 1.0)]
+    duck.open()
+    assert len(volume.calls) == 2
+
+
+def test_the_duck_is_open_when_playout_ends_in_the_middle_of_a_close():
+    volume, sink = _SlowVolume(), _PacedSink()
+    duck = DuckControl(volume, object_id=7)
+    playout = Playout(Direction.IN, sink, duck=duck)
+    playout.submit(SPEECH * 5)
+    stop = threading.Event()
+    thread = threading.Thread(target=playout.run, args=(stop,), daemon=True)
+    thread.start()
+    assert volume.entered.wait(2)
+    stop.set()
+    time.sleep(0.02)
+    volume.release.set()
+    thread.join(3)
+    assert not thread.is_alive()
+    assert volume.calls == [0.0, 1.0] and duck.is_open
+    assert not [t for t in threading.enumerate() if t.name == "duck"]
+
+
+def test_a_volume_command_that_never_returns_does_not_hold_up_the_exit(monkeypatch):
+    monkeypatch.setattr("sidetap_live.playout.DUCK_JOIN_S", 0.05)
+    volume = _SlowVolume()
+    duck = DuckControl(volume, object_id=7)
+    duck.start()
+    duck.close()
+    assert volume.entered.wait(2)
+    asked = []
+
+    def release():
+        asked.extend(volume.calls)
+        volume.release.set()
+
+    threading.Timer(0.5, release).start()
+    duck.finish()
+    assert asked == [0.0, 1.0], "the open was sent while the close still hung"
+
+
+def test_the_sink_is_closed_even_if_the_duck_cannot_be_opened():
+    class Broken(DuckControl):
+        def finish(self):
+            raise RuntimeError("boom")
+
+    sink, stop = FakeAudioSink(), threading.Event()
+    stop.set()
+    with pytest.raises(RuntimeError):
+        Playout(Direction.IN, sink, duck=Broken(FakeVolumeControl(), object_id=7)).run(stop)
+    assert sink.closed
+
+
+def test_the_end_of_a_spell_of_failures_is_logged_with_its_length(caplog):
+    """The warning says it began. How long the original played over the
+    translation is what a report needs."""
+    now = [99.0]
+
+    class Hanging(FakeVolumeControl):
+        def set_volume(self, object_id, fraction):
+            now[0] += 0 if self.ok else 1.0
+            return super().set_volume(object_id, fraction)
+
+    volume = Hanging(ok=False)
+    duck = DuckControl(volume, object_id=7, clock=lambda: now[0])
+    with caplog.at_level("INFO"):
+        duck.close()
+        now[0] = 105.0
+        duck.close()
+        now[0] = 110.0
+        volume.ok = True
+        duck.close()
+        duck.open()
+    said = [r.getMessage() for r in caplog.records if "duck" in r.getMessage()]
+    assert len(said) == 1 and "11.0 s" in said[0] and "2 failed" in said[0]

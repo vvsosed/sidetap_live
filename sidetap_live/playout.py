@@ -50,6 +50,14 @@ DUCK_HOLD_TICKS = max(1, int(DUCK_HOLD_S * 1000 / CHUNK_MS))
 # of magnitude below either measured speech level.
 DRAIN_PEAK = 64
 
+# Between two tries of a volume command that failed. One that hangs paces
+# itself; this is for one that fails at once.
+DUCK_RETRY_S = 0.1
+# How long the end of playout waits for a command in flight: longer than
+# VOLUME_TIMEOUT_S, and with the last open after it still inside run.py's
+# SHUTDOWN_JOIN_S.
+DUCK_JOIN_S = 1.5
+
 # Shortest quiet run the drain may touch. Clear speech routinely contains a
 # quiet 20 ms frame inside a word, so keying on single frames clips
 # consonants - and restricting the drain to the head does not help, because
@@ -147,13 +155,24 @@ def has_speech(pcm: bytes, frame_bytes: int = CHUNK_BYTES,
 
 
 class DuckControl:
-    """Silences (or lowers) the remote party's original while we speak."""
+    """Silences (or lowers) the remote party's original while we speak.
+
+    close() and open() say what is wanted and, once start() has been called,
+    return at once: a thread of the duck's own runs the command. They used to
+    run it themselves, on the playout thread, and on 2026-12-16 a wpctl that
+    hung for 11 s held the translation to 3 chunks a second instead of 50.
+
+    Before start() and after finish() there is no thread, and the caller runs
+    the command.
+    """
 
     def __init__(
         self,
         volume: VolumeControl,
         object_id: int | Callable[[], int | None],
         level: float = 0.0,
+        *,
+        clock: Callable[[], float] = time.monotonic,
     ):
         """`object_id` may be a callable, and for a live session it must be.
 
@@ -167,51 +186,123 @@ class DuckControl:
         self._volume = volume
         self._object_id = object_id
         self._level = level
+        self._clock = clock
+        self._cond = threading.Condition()
+        self._thread: threading.Thread | None = None
+        self._stopping = False
+        self._want_closed = False
+        # The last state a command confirmed, and whether anything has been
+        # tried since. A command that failed may have worked: one killed for
+        # taking too long can have reached the server first.
         self._closed = False
+        self._sure = True
         # State changes, failed set_volume calls, and whether the latest
         # attempt failed. A failure used to vanish - False, retried on the
         # next tick - which is how a duck that could not close played the
         # original at full volume under every translation with nothing
         # recorded. A duck with no id yet is not a failure: close() is owed,
-        # and the next transition retries it.
+        # and the next try picks it up.
         self.transitions = 0
         self.failures = 0
         self.failing = False
+        # When the current run of failures began, and how many it has.
+        self._failing_since = 0.0
+        self._failed_tries = 0
 
-    def _resolve(self) -> int | None:
-        if callable(self._object_id):
-            return self._object_id()
-        return self._object_id
+    def start(self) -> None:
+        with self._cond:
+            if self._thread is not None:
+                return
+            self._stopping = False
+            self._thread = threading.Thread(target=self._run, name="duck", daemon=True)
+            self._thread.start()
 
-    def _set(self, object_id: int, fraction: float) -> bool:
-        ok = self._volume.set_volume(object_id, fraction)
-        if ok:
-            self.transitions += 1
-            self.failing = False
-        else:
-            self.failures += 1
-            self.failing = True
-        return ok
+    def finish(self) -> None:
+        """Stop the thread and leave the duck open."""
+        thread = self._thread
+        if thread is not None:
+            with self._cond:
+                self._stopping = True
+                self._cond.notify_all()
+            thread.join(DUCK_JOIN_S)
+            self._thread = None
+        self.open()
 
     def close(self) -> None:
-        # Flip only on success, so a failed wpctl call (or a duck not yet
-        # registered) is retried on the next transition.
-        if self._closed:
-            return
-        object_id = self._resolve()
-        if object_id is not None and self._set(object_id, self._level):
-            self._closed = True
+        self._ask(True)
 
     def open(self) -> None:
-        if not self._closed:
-            return
-        object_id = self._resolve()
-        if object_id is not None and self._set(object_id, 1.0):
-            self._closed = False
+        self._ask(False)
 
     @property
     def is_open(self) -> bool:
         return not self._closed
+
+    def _ask(self, closed: bool) -> None:
+        with self._cond:
+            if closed != self._want_closed:
+                self._want_closed = closed
+                self._cond.notify_all()
+            if self._thread is not None:
+                return
+        if self._owed():
+            self._try()
+
+    def _owed(self) -> bool:
+        return self._want_closed != self._closed or not self._sure
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._stopping or self._owed())
+                if self._stopping:
+                    return
+            began = self._clock()
+            try:
+                done = self._try()
+            except Exception:
+                # A dead thread would leave the duck where it is for the rest
+                # of the call. Said once a spell: it is tried again at once.
+                if not self.failing:
+                    log.exception("the duck could not be moved")
+                self._failed(began)
+                done = False
+            if not done:
+                with self._cond:
+                    if not self._stopping:
+                        # Woken early by a change of mind, which is what the
+                        # next try then carries out.
+                        self._cond.wait(DUCK_RETRY_S)
+
+    def _try(self) -> bool:
+        closed = self._want_closed
+        object_id = self._object_id() if callable(self._object_id) else self._object_id
+        if object_id is None:
+            return False
+        self._sure = False
+        began = self._clock()
+        if not self._volume.set_volume(object_id, self._level if closed else 1.0):
+            self._failed(began)
+            return False
+        self._closed = closed
+        self._sure = True
+        self.transitions += 1
+        if self.failing:
+            self.failing = False
+            log.info(
+                "the duck moves again, after %.1f s and %d failed tries",
+                self._clock() - self._failing_since,
+                self._failed_tries,
+            )
+        return True
+
+    def _failed(self, began: float) -> None:
+        if not self.failing:
+            self.failing = True
+            self._failing_since = began
+            self._failed_tries = 0
+        self.failures += 1
+        self._failed_tries += 1
 
 
 class Playout:
@@ -534,6 +625,8 @@ class Playout:
         The finally opens the duck unconditionally: a duck stuck closed
         silences the person you are talking to.
         """
+        if self._duck is not None:
+            self._duck.start()
         try:
             while not stop.is_set():
                 try:
@@ -548,9 +641,11 @@ class Playout:
                 if getattr(self._sink, "failed", False):
                     stop.wait(CHUNK_MS / 1000)
         finally:
-            if self._duck is not None:
-                self._duck.open()
-            self._sink.close()
+            try:
+                if self._duck is not None:
+                    self._duck.finish()
+            finally:
+                self._sink.close()
 
 
 def earcon(duration_s: float = 0.25, frequency: float = 880.0, level: float = 0.25) -> bytes:
