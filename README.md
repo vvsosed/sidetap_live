@@ -239,9 +239,11 @@ call. Under 0.5x the pane lights `OUTPUT STALLING`: the session is up, the
 transcription is still arriving, and a fraction of the audio is. Nothing
 recovers from that automatically; quit and start again. `SINK STALLED` is the
 opposite case — the model is delivering and the playout thread has been stuck
-inside one write to `pw-cat` for over a second. `DUCK FAILING` means `wpctl`
-cannot set the duck's volume, so the original is playing at full volume under
-the translation. Neither has fired on a real call. And when a direction
+inside one write to `pw-cat` for over a second; it has not been seen on a real
+call. `DUCK FAILING` means `wpctl` cannot set the duck's volume, so the original
+stays as it was, at full volume under the translation or muted after it. That
+has happened: for 11 s on one call. It is tried again until it works, the
+translation plays on meanwhile, and the log says how long it took. And when a direction
 cannot keep a session at all, the server's own words — which name the cause
 and sometimes carry the URL that clears it — are printed in red in that
 direction's pane, because under the TUI the log is a file nobody is watching.
@@ -549,7 +551,7 @@ Real, current limitations — not aspirational TODOs.
   ru↔en Teams calls, and three of this program's worst bugs passed every
   offline test and showed up only on one. What those calls did not cover is
   `docs/manual-smoke.md`, worked through as a checklist: fifteen items, every
-  one of them something the 755 automated tests structurally cannot reach, and
+  one of them something the 766 automated tests structurally cannot reach, and
   a list at its end of changes no run has exercised yet.
 
 ## More detail

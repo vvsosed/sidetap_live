@@ -1,6 +1,6 @@
 # Manual smoke checklist
 
-The automated suite is 755 tests that run with no audio hardware, no network
+The automated suite is 766 tests that run with no audio hardware, no network
 and no credentials. That property is why it is worth having — and it is also
 exactly why it cannot answer anything below.
 
@@ -262,11 +262,18 @@ compare the panes against what you noted at the five-minute mark:
   yet, a suspended session or one still inside its first window.
 - If the translation goes quiet while `rate` still reads 1.00x, look for
   `SINK STALLED`: the model is delivering and the playout thread is stuck in
-  one write to `pw-cat`. `DUCK FAILING` is the other name: the original is
-  audible at full volume under the translation. Neither has fired on a real
-  call; the 2026-10-15 report that prompted them was bypass's own 30 s
-  suspend, which the incoming direction no longer has. Both are reported
-  only. Run with `--probe-audio` and the probe records the playout side once
+  one write to `pw-cat`. It has not fired on a real call; the 2026-10-15
+  report that prompted it was bypass's own 30 s suspend, which the incoming
+  direction no longer has.
+- `DUCK FAILING` means `wpctl` does not answer, so the original stays at the
+  volume it had. On 2026-12-16 that went on for 11 s and, because the command
+  ran on the playout thread, the translation all but stopped with it: 3
+  chunks a second and 10.6 s of it waiting. The command has a thread of its
+  own since. **No call has hit it since**, so if the name comes up, listen:
+  the translation must go on at its normal pace, over the original. Then
+  look in the log for `the duck moves again, after`. Why `wpctl` hung is
+  unknown, and the time and length of each spell is what would help.
+- For either, run with `--probe-audio` and the probe records the playout side once
   a second — backlog, chunks written, duck state, seconds blocked — beside
   the model's chunks.
 
@@ -413,9 +420,9 @@ Everything below landed from a code review and is verified only against the
 fakes in `tests/conftest.py`. The suite cannot reach any of it, which is what
 this checklist is for — treat these as unconfirmed until it has been run:
 
-- **A stalled playout sink is named within a second.** `SINK STALLED` and
-  `DUCK FAILING` have never fired on a real call; the 2026-10-16 call ran
-  38 minutes on them without a false alarm. The next time the translation
+- **A stalled playout sink is named within a second.** `SINK STALLED` has
+  never fired on a real call; the 2026-10-16 call ran 38 minutes on it
+  without a false alarm. The next time the translation
   goes quiet with `rate` at 1.00x, note what the pane says and what you
   hear — silence, or the original — before toggling anything.
 - **Routing defers while the duck has a node but no ports yet.** Check 2 is
