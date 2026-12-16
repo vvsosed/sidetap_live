@@ -1,6 +1,6 @@
 # Manual smoke checklist
 
-The automated suite is 612 tests that run with no audio hardware, no network
+The automated suite is 755 tests that run with no audio hardware, no network
 and no credentials. That property is why it is worth having — and it is also
 exactly why it cannot answer anything below.
 
@@ -508,7 +508,9 @@ this checklist is for — treat these as unconfirmed until it has been run:
   ended the dashboard, and the call with it. Covered offline; on a call there
   is nothing to do but notice a bracket when one comes by.
 
-- **`--mic-gate` has never been on a call.** It was run against a real room
+- **`--mic-gate` has never been spoken through on a call.** The one call with
+  it (2026-12-15) was muted throughout; it held the microphone for 1232 s of
+  1339. Before that it was run against a real room
   with test tones on 2026-12-11, each hold 0.1 s shorter than it is now:
   six bursts, 339 leaked 10 ms frames in the raw microphone, none in what
   the outgoing direction was handed. That is one desk, one volume, and
@@ -538,6 +540,49 @@ this checklist is for — treat these as unconfirmed until it has been run:
   is speaking - means the call's stream is never quieter than
   `MIC_GATE_PEAK`; report what the messenger was, because that level has
   not been measured for any of them.
+
+- **`--record-in` has recorded one call** (2026-12-15, 22.3 min): nothing
+  lost, no silence put in, never ahead of its clock. After each of 18
+  silences in the file the transcript's next line came about 2 s later, as
+  much at the end as at the start, and a second model read the same words
+  in it. Nobody has listened to it, and no call has gone past 29 minutes.
+  On the next one, with the flag:
+  1. Afterwards, play `<session>.in.wav`. It must hold their voices, and
+     neither yours nor the translation.
+  2. Its length must be the call's, from start to Ctrl-C.
+  3. Pick a line of theirs in `<session>.original.md` and seek to its
+     timestamp in the file. You must hear that sentence a second or two
+     before the mark: the transcript stamps text when it arrives.
+  4. Press `b` for a minute and `m` for a minute during the call. The file
+     must have no hole in either.
+  5. Read what the log says of it:
+  ```bash
+  grep "recording" transcripts/<session>.log
+  ```
+  `lost` must be 0.0 s. `silence where no audio arrived` is the figure to
+  write down. On a call whose stream never went away it counts the times
+  the file fell half a second behind its clock and was padded: one
+  ten-minute run without a call put the rate at about once an hour, on a
+  busy machine. Much more than half a second an hour, with a stream that
+  stayed up, means the capture is losing audio somewhere before this.
+  `ahead of its clock` is the other figure to write down, and it must be
+  near 0.0 s. Nothing brings back a file that is ahead, because that would
+  mean cutting audio out, so on a sound card that runs fast it grows for
+  the whole call and the times in the file are late by as much. Which way
+  the card under a real call runs has not been measured. A figure past
+  half a second is the reason to decide whether to cut.
+
+- **`--label-speakers` has never run at the end of a call.** The request was
+  made by hand on one recording, and the answer replayed through the code.
+  After a call with the flag:
+  1. "Speaker labels: sending ..." must appear after "Saved:", with the call's
+     own audio already back to normal.
+  2. Read `<session>.original.md` against what you remember. Write down how
+     many people spoke and how many it found.
+  3. Press Ctrl-C during it once. The file must still say `**Them**`, and the
+     `sidetap-live label` command it prints must then work.
+  4. On a call over 29 minutes, find the line "Part 2" and check that nobody is
+     cut off in the middle of a word there.
 
 ## Things that are known-untested
 

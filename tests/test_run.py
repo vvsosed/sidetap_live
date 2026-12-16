@@ -5,7 +5,7 @@ import time
 import pytest
 
 from sidetap_live.metrics import Metrics
-from sidetap_live.types import NO_AUDIO_S, TTS_RATE, AudioOut, Direction
+from sidetap_live.types import NO_AUDIO_S, TTS_RATE, AudioOut, Direction, TranscriptEvent
 from tests.conftest import (
     FakeLinker,
     FakeSessionFactory,
@@ -1179,6 +1179,12 @@ def _pump_queues(session, monkeypatch) -> dict:
     }
 
 
+def _capture_delivers(session, chunk) -> None:
+    """What the capture thread does with a block before queueing it."""
+    for observe in session.capture.observers.get(chunk.track, ()):
+        observe(chunk)
+
+
 def _loud_call_block(t_start: float):
     from sidetap_live.micgate import MIC_GATE_PEAK
     from sidetap_live.types import BLOCK_BYTES, REMOTE, AudioChunk
@@ -1229,14 +1235,13 @@ def test_with_the_gate_the_call_still_reaches_its_pump_untouched(
 def test_with_the_gate_the_call_being_audible_silences_the_microphone(
     session_args, fake_ports, monkeypatch
 ):
-    from sidetap_live.types import BLOCK_BYTES, MIC, REMOTE
+    from sidetap_live.types import BLOCK_BYTES, MIC
 
     session_args.mic_gate = True
     session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
     try:
         queues = _pump_queues(session, monkeypatch)
-        # What the capture thread does with each block of the call.
-        session.capture.observers[REMOTE](_loud_call_block(1.0))
+        _capture_delivers(session, _loud_call_block(1.0))
 
         session.capture.queues[MIC].put(_mic_block(1.0))
         session.capture.queues[MIC].put(_mic_block(1.1))
@@ -1297,13 +1302,13 @@ def test_a_held_microphone_is_published_for_the_pane(
     session_args, fake_ports, monkeypatch
 ):
     from sidetap_live.micgate import ORIGINAL_HOLD_S
-    from sidetap_live.types import MIC, REMOTE
+    from sidetap_live.types import MIC
 
     session_args.mic_gate = True
     session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
     try:
         queues = _pump_queues(session, monkeypatch)
-        session.capture.observers[REMOTE](_loud_call_block(1.0))
+        _capture_delivers(session, _loud_call_block(1.0))
         after = 1.0 + ORIGINAL_HOLD_S
         for t_start in (1.0, after, after + 0.1):
             session.capture.queues[MIC].put(_mic_block(t_start))
@@ -1321,14 +1326,14 @@ def test_the_log_says_the_gate_is_on_and_how_much_it_held(
 ):
     """Under the TUI the log is the only record of why the other party heard
     nothing of a sentence."""
-    from sidetap_live.types import MIC, REMOTE
+    from sidetap_live.types import MIC
 
     session_args.mic_gate = True
     session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
     with caplog.at_level(logging.INFO):
         try:
             queues = _pump_queues(session, monkeypatch)
-            session.capture.observers[REMOTE](_loud_call_block(1.0))
+            _capture_delivers(session, _loud_call_block(1.0))
             for t_start in (1.0, 1.1, 5.0, 5.1):
                 session.capture.queues[MIC].put(_mic_block(t_start))
             for _ in range(3):
@@ -1351,3 +1356,363 @@ def test_a_call_without_the_gate_says_nothing_about_one(
         finally:
             session.shutdown()
     assert not [r for r in caplog.records if "mic gate" in r.getMessage()]
+
+
+# ---------- --record-in ----------
+
+
+def _wav_frames(path) -> bytes:
+    import wave
+
+    with wave.open(str(path), "rb") as wav:
+        return wav.readframes(wav.getnframes())
+
+
+def _call_block(t_start: float, value: int = 0x22):
+    from sidetap_live.types import BLOCK_BYTES, REMOTE, AudioChunk
+
+    return AudioChunk(track=REMOTE, pcm=bytes([value]) * BLOCK_BYTES, t_start=t_start)
+
+
+def test_without_the_flag_no_audio_is_kept(session_args, fake_ports, monkeypatch):
+    """Off by default: it stores other people's voices."""
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        _pump_queues(session, monkeypatch)
+        _capture_delivers(session, _call_block(0.0))
+    finally:
+        session.shutdown()
+    assert session.recording is None
+    assert list(session_args.out.glob("*.wav")) == []
+
+
+def test_with_the_flag_the_call_is_saved_beside_its_transcript(
+    session_args, fake_ports, monkeypatch
+):
+    session_args.record_in = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        _pump_queues(session, monkeypatch)
+        _capture_delivers(session, _call_block(0.0, 1))
+        _capture_delivers(session, _call_block(0.1, 2))
+    finally:
+        session.shutdown()
+
+    path = session.transcript.jsonl_path.with_suffix(".in.wav")
+    assert session.recording.path == path
+    assert _wav_frames(path) == _call_block(0.0, 1).pcm + _call_block(0.1, 2).pcm
+
+
+def test_the_recording_is_of_the_other_side_only(session_args, fake_ports, monkeypatch):
+    """The user's own voice is not in it, by construction and not by luck."""
+    from sidetap_live.types import REMOTE
+
+    session_args.record_in = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        _pump_queues(session, monkeypatch)
+        assert list(session.capture.observers) == [REMOTE]
+        _capture_delivers(session, _mic_block(0.0))
+    finally:
+        session.shutdown()
+    assert _wav_frames(session.recording.path) == b""
+
+
+def test_the_recording_keeps_the_transcript_s_time(session_args, fake_ports, monkeypatch):
+    """The transcript's clock starts earlier in setup() than the capture's.
+    A second in the file has to be the same second in the transcript."""
+    from sidetap_live import run as run_module
+    from sidetap_live.types import TARGET_RATE
+
+    real_capture = run_module.PipeWireCapture
+
+    def a_capture_made_two_seconds_later(*args, **kwargs):
+        fake_ports.clock.advance(2.0)
+        return real_capture(*args, **kwargs)
+
+    monkeypatch.setattr(run_module, "PipeWireCapture", a_capture_made_two_seconds_later)
+    session_args.record_in = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        _pump_queues(session, monkeypatch)
+        _capture_delivers(session, _call_block(0.0))
+    finally:
+        session.shutdown()
+
+    assert _wav_frames(session.recording.path) == (
+        bytes(2 * TARGET_RATE * 2) + _call_block(0.0).pcm
+    )
+
+
+def test_the_gate_and_the_recording_both_watch_the_call(
+    session_args, fake_ports, monkeypatch
+):
+    from sidetap_live.types import MIC, REMOTE
+
+    session_args.record_in = True
+    session_args.mic_gate = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        queues = _pump_queues(session, monkeypatch)
+        assert len(session.capture.observers[REMOTE]) == 2
+        loud = _loud_call_block(1.0)
+        _capture_delivers(session, loud)
+
+        session.capture.queues[MIC].put(_mic_block(1.0))
+        session.capture.queues[MIC].put(_mic_block(1.1))
+        assert queues["out"].get(timeout=0).held is True
+    finally:
+        session.shutdown()
+    assert _wav_frames(session.recording.path).endswith(loud.pcm)
+
+
+def test_the_log_says_where_the_recording_is_and_what_it_holds(
+    session_args, fake_ports, monkeypatch, caplog
+):
+    session_args.record_in = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    with caplog.at_level(logging.INFO):
+        try:
+            _pump_queues(session, monkeypatch)
+            _capture_delivers(session, _call_block(0.0))
+        finally:
+            session.shutdown()
+
+    said = [r.getMessage() for r in caplog.records if "recording" in r.getMessage()]
+    name = session.recording.path.name
+    assert any(name in line and "voices" in line for line in said), said
+    assert any("0.1 s saved" in line for line in said), said
+
+
+def test_a_recording_that_cannot_be_made_stops_the_start(session_args, fake_ports):
+    """Asked for and impossible is a reason not to start, said on screen. A
+    meeting recorded to nowhere is found out when it is over."""
+    session_args.record_in = True
+    (session_args.out / "s1.in.wav").mkdir()
+    session = build_session(
+        session_args, fake_ports, sessions=FakeSessionFactory(), session_name="s1"
+    )
+    with pytest.raises(OSError):
+        session.setup()
+    session.shutdown()
+    assert session.router_restored is True
+
+
+def test_a_failing_recording_close_does_not_swallow_a_clean_shutdown(
+    session_args, fake_ports, monkeypatch
+):
+    session_args.record_in = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    session.setup()
+
+    def boom():
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(session.recording, "close", boom)
+    session.shutdown()          # must not raise
+    assert session.router_restored is True
+
+
+def test_the_exit_summary_names_the_recording(session_args, fake_ports, monkeypatch):
+    from sidetap_live.run import exit_summary
+
+    session_args.record_in = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        _pump_queues(session, monkeypatch)
+    finally:
+        session.shutdown()
+
+    lines = exit_summary(session).splitlines()
+    assert f"  {session.recording.path}" in lines
+    assert f"  {session.transcript.md_path}" in lines
+    assert not any("incomplete" in line for line in lines)
+
+
+def test_the_exit_summary_names_no_recording_when_none_was_made(
+    session_args, fake_ports, monkeypatch
+):
+    from sidetap_live.run import exit_summary
+
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        _pump_queues(session, monkeypatch)
+    finally:
+        session.shutdown()
+    assert ".wav" not in exit_summary(session)
+
+
+def test_the_exit_summary_says_when_the_recording_is_incomplete(
+    session_args, fake_ports, monkeypatch
+):
+    """Under the TUI the log is a file nobody is watching. The screen the
+    user is left with has to say the file is not the whole meeting."""
+    from sidetap_live.run import exit_summary
+
+    session_args.record_in = True
+    session = build_session(session_args, fake_ports, sessions=FakeSessionFactory())
+    try:
+        session.setup()
+
+        def full(pcm, at):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(session.recording._timeline, "write", full)
+        monkeypatch.setattr(session.capture, "start", lambda: None)
+        monkeypatch.setattr(session, "_spawn", lambda target, args, name: None)
+        session.start()
+        _capture_delivers(session, _call_block(0.0))
+        session.recording._thread.join(2)
+    finally:
+        session.shutdown()
+
+    summary = exit_summary(session)
+    assert "incomplete" in summary
+    assert "No space left on device" in summary
+
+
+# ---------- --label-speakers ----------
+
+
+class _Transcriber:
+    def __init__(self, error=None):
+        self.error, self.seen, self.handlers = error, [], []
+
+    def transcribe(self, wav):
+        import signal
+
+        from sidetap_live.ports import SpeakerTurn, TranscribedAudio
+
+        self.seen.append(wav)
+        self.handlers += [signal.getsignal(s) for s in (
+            signal.SIGINT, signal.SIGTERM, signal.SIGHUP)]
+        if self.error:
+            raise self.error
+        return TranscribedAudio(turns=[SpeakerTurn("spk:0", "Hello.")], usd=0.11)
+
+
+def _call(session_args, fake_ports, monkeypatch, transcriber, *, blocks=3, late=False):
+    """A whole run_session with a call in the middle of it."""
+    from sidetap_live import run as run_module
+
+    made = []
+
+    def session(args, *a, **k):
+        made.append(build_session(args, fake_ports))
+        real_setup = made[-1].setup
+
+        def setup():
+            real_setup()
+            # No pw-record behind the fakes, so no capture node ever appears.
+            made[-1].capture.start = lambda: None
+
+        made[-1].setup = setup
+        return made[-1]
+
+    def headless(session):
+        for i in range(blocks):
+            _capture_delivers(session, _call_block(i * 0.1))
+        session.transcript.write(TranscriptEvent(
+            t=0.1, direction=Direction.IN, kind="source", text=" Hello."))
+        if late:
+            session.transcript.write(TranscriptEvent(
+                t=90.0, direction=Direction.IN, kind="source", text=" More."))
+
+    monkeypatch.setattr(run_module, "Session", session)
+    monkeypatch.setattr(run_module, "_run_headless", headless)
+    code = run_module.run_session(
+        session_args, graph=fake_ports.graph, launcher=fake_ports.launcher,
+        linker=fake_ports.linker, clock=fake_ports.clock, transcriber=transcriber,
+    )
+    return code, made[0]
+
+
+def test_with_the_flag_the_speakers_are_labelled_once_the_call_is_over(
+    session_args, fake_ports, monkeypatch, capsys
+):
+    session_args.label_speakers = True
+    transcriber = _Transcriber()
+    code, session = _call(session_args, fake_ports, monkeypatch, transcriber)
+    assert code == 0
+    assert len(transcriber.seen) == 1
+    assert session.router_restored, "labelled before the call was given back"
+    assert "**Speaker 1**" in session.transcript.original_path.read_text()
+    printed = capsys.readouterr().out
+    assert printed.index("Saved:") < printed.index("Speaker labels")
+    assert "$0.11" in printed
+
+
+def test_the_flag_records_the_call_without_being_told_to(session_args, fake_ports, monkeypatch):
+    session_args.label_speakers = True
+    _, session = _call(session_args, fake_ports, monkeypatch, _Transcriber())
+    assert session.recording is not None
+
+
+def test_a_recording_alone_is_never_uploaded(session_args, fake_ports, monkeypatch):
+    session_args.record_in = True
+    transcriber = _Transcriber()
+    _call(session_args, fake_ports, monkeypatch, transcriber)
+    assert transcriber.seen == []
+
+
+@pytest.mark.parametrize("error", [RuntimeError("boom"), KeyboardInterrupt()])
+def test_a_labelling_that_fails_costs_the_labels_and_says_how_to_retry(
+    session_args, fake_ports, monkeypatch, capsys, error
+):
+    """The call went fine and its transcript is on disk: the exit code and
+    the files say so whatever the labelling did."""
+    session_args.label_speakers = True
+    code, session = _call(session_args, fake_ports, monkeypatch, _Transcriber(error))
+    assert code == 0
+    assert "**Them**" in session.transcript.original_path.read_text()
+    printed = capsys.readouterr().out
+    assert f"sidetap-live label {session.recording.path}" in printed
+
+
+@pytest.fixture(autouse=True)
+def _signals_as_they_were():
+    import signal
+
+    kinds = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    before = [signal.getsignal(s) for s in kinds]
+    yield
+    for kind, handler in zip(kinds, before, strict=True):
+        signal.signal(kind, handler)
+
+
+def test_nohup_still_means_what_it_says(session_args, fake_ports, monkeypatch):
+    import signal
+
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    session_args.label_speakers = True
+    transcriber = _Transcriber()
+    _call(session_args, fake_ports, monkeypatch, transcriber)
+    assert transcriber.handlers[2] == signal.SIG_IGN
+
+
+def test_labels_that_do_not_cover_the_call_are_said_to(session_args, fake_ports, monkeypatch, capsys):
+    session_args.label_speakers = True
+    _call(session_args, fake_ports, monkeypatch, _Transcriber(), late=True)
+    assert "no labels for part of the call" in capsys.readouterr().out
+
+
+def test_ctrl_c_reaches_the_labelling(session_args, fake_ports, monkeypatch):
+    """During the call the handler only sets a flag for the pipeline. Left in
+    place, Ctrl-C would do nothing at all while an upload crawls."""
+    import signal
+
+    session_args.label_speakers = True
+    transcriber = _Transcriber()
+    _call(session_args, fake_ports, monkeypatch, transcriber)
+    assert transcriber.handlers == [signal.default_int_handler] * 3
+
+
+def test_the_log_does_not_promise_no_upload_when_there_will_be_one(
+    session_args, fake_ports, monkeypatch, caplog
+):
+    session_args.label_speakers = True
+    with caplog.at_level(logging.INFO):
+        _call(session_args, fake_ports, monkeypatch, _Transcriber())
+    said = next(r.getMessage() for r in caplog.records if "is being saved to" in r.getMessage())
+    assert "nothing uploads it" not in said
+    assert "Google" in said

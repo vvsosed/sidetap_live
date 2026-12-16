@@ -241,7 +241,7 @@ def test_an_observer_is_shown_each_chunk_before_it_is_queued(idle_graph):
         seen.append(chunk)
         queued_when_seen.append(capture.queues[MIC].accepted)
 
-    capture.observers[MIC] = observe
+    capture.observe(MIC, observe)
     recorder = capture.recorders[MIC]
     recorder.start()
     capture.pump(MIC, recorder)
@@ -254,7 +254,7 @@ def test_an_observer_is_shown_each_chunk_before_it_is_queued(idle_graph):
 def test_an_observer_sees_only_its_own_track(idle_graph):
     capture = _mic_only_capture(idle_graph)
     seen = []
-    capture.observers[REMOTE] = seen.append
+    capture.observe(REMOTE, seen.append)
     recorder = capture.recorders[MIC]
     recorder.start()
     capture.pump(MIC, recorder)
@@ -271,15 +271,51 @@ def test_an_observer_that_raises_does_not_stop_the_capture(idle_graph, caplog):
         calls.append(chunk)
         raise RuntimeError("boom")
 
-    capture.observers[MIC] = broken
+    capture.observe(MIC, broken)
     recorder = capture.recorders[MIC]
     recorder.start()
     capture.pump(MIC, recorder)
 
     assert capture.queues[MIC].accepted == 3
     assert len(calls) == 1
-    assert MIC not in capture.observers
+    assert not capture.observers.get(MIC)
     assert any("observer" in r.getMessage() for r in caplog.records)
+
+
+def test_a_track_can_have_several_observers(idle_graph):
+    """The microphone gate and the recording both watch the call."""
+    capture = _mic_only_capture(idle_graph)
+    first, second = [], []
+    capture.observe(MIC, first.append)
+    capture.observe(MIC, second.append)
+    recorder = capture.recorders[MIC]
+    recorder.start()
+    capture.pump(MIC, recorder)
+
+    assert len(first) == 3
+    assert second == first
+
+
+def test_an_observer_that_raises_leaves_the_others_watching(idle_graph, caplog):
+    """Each fails alone. A recording that cannot write must not take the
+    microphone gate with it, and the other way round."""
+    capture = _mic_only_capture(idle_graph)
+    calls = []
+    seen = []
+
+    def broken(chunk):
+        calls.append(chunk)
+        raise RuntimeError("boom")
+
+    capture.observe(MIC, broken)
+    capture.observe(MIC, seen.append)
+    recorder = capture.recorders[MIC]
+    recorder.start()
+    capture.pump(MIC, recorder)
+
+    assert len(calls) == 1
+    assert len(seen) == 3
+    assert capture.observers[MIC] == [seen.append]
 
 
 def test_pump_marks_a_track_dead_when_pw_record_exits(idle_graph):

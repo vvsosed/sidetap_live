@@ -26,7 +26,7 @@ interpreter, which is answerable without a baseline.
 
 `sidetap_live/` is the application; see **Architecture** below.
 
-`tests/` holds **612 tests that run with no audio hardware, no network and no
+`tests/` holds **755 tests that run with no audio hardware, no network and no
 credentials** — every subprocess, socket and clock sits behind a `Protocol` in
 `ports.py`, with a real implementation in `adapters.py` and a fake in
 `tests/conftest.py`. Verify that property still holds with:
@@ -43,8 +43,8 @@ mattered. CI runs `uvx ruff check .` alongside it; the ruleset in
 `pyproject.toml` is deliberately narrow and says why, because a linter that
 flags the design is a linter that gets switched off.
 
-`docs/experiments/` records the nine measurements the design rests on, in
-eight files: the `1007` region-subtag post-mortem is an addendum at the end of
+`docs/experiments/` records the ten measurements the design rests on, in
+nine files: the `1007` region-subtag post-mortem is an addendum at the end of
 `01-connect.md` rather than a file of its own, because it was found by a real
 call failing rather than by an experiment. **Experiment 6 corrects experiments
 2 and 4** — both were calibrated on sessions with nothing to translate, and
@@ -53,6 +53,8 @@ premise** that nothing but the target language can be told to this model: a
 `system_instruction` glossary is obeyed, which is what `--context` is.
 **Experiment 8 is about another model**: it fed the same clips to
 `gemini-4-live-translate`, which `--model` tries and nothing defaults to.
+**Experiment 9 is about a third**, `gemini-3.5-transcribe`, which says who
+spoke once a call is over, and is what `--label-speakers` is.
 **Prefer a number from there
 over a claim from memory — and prefer one taken from a real call over one
 taken from a fed clip.** Six of the first eight contradicted either Google's
@@ -88,7 +90,7 @@ pw-cli --version                   # needs >= 0.3.60
 pw-dump | head                     # graph as JSON
 wpctl status                       # sinks/sources, incl. this program's nodes
 
-uv run pytest -q                                    # 612 tests, no audio/network/creds
+uv run pytest -q                                    # 755 tests, no audio/network/creds
 uvx ruff check .                                    # lint; CI runs this too
 uv run sidetap-live devices                         # run this MID-CALL, not before
 uv run sidetap-live doctor                          # environment checks
@@ -98,6 +100,7 @@ uv run sidetap-live doctor --model gemini-4-live-translate      # can this key u
 uv run sidetap-live doctor --install                # write the virtual-mic config (once)
 uv run sidetap-live doctor --repair                 # replay the journal after a crash
 uv run sidetap-live run --app zoom --their-lang ru-RU --my-lang en-US
+uv run sidetap-live label transcripts/SESSION.in.wav            # PAID; uploads the recording
 ```
 
 **Credentials: `GEMINI_API_KEY` and nothing else.** This project uses no GCP
@@ -178,7 +181,10 @@ code path.
 | `adapters.py` | the real ports — every subprocess on the audio path | ported |
 | `activity.py` | `SpeechActivity` observes speech; `OverlapWatch` | new |
 | `micgate.py` | `MicGate` — silence for the microphone while incoming sound is audible, behind `--mic-gate` | new |
-| `live.py` | `GeminiLiveSession` — the only module that talks to Gemini | new |
+| `callwav.py` | `CallWav` — the incoming audio to `<session>.in.wav`, behind `--record-in` | new |
+| `speakers.py` | who said what, after the call: cuts the recording, takes the times from the live transcript, rewrites `.original.md` | new |
+| `transcribe.py` | `GeminiTranscriber` — one recording to `gemini-3.5-transcribe`; the only Gemini request that is not live | new |
+| `live.py` | `GeminiLiveSession` — the only module that opens a live session | new |
 | `interpreter.py` | `DirectionInterpreter` — lifecycle, rotation, send/receive | new |
 | `preroll.py` | `PreRoll` — bounded ring of recent capture | new |
 | `cost.py` | audio-token rates as configuration | new |
@@ -240,8 +246,8 @@ preference and these are not.
   never closes: the original plays under every translation for the whole call,
   with nothing on screen explaining why.
 - **Third-party imports are lazy**, inside the function bodies that need them —
-  `google.genai` in `live.py`, `cli.py` and `run.py`; `webrtcvad` in
-  `activity.py`. This is what lets 612 tests import the package with no
+  `google.genai` in `live.py`, `transcribe.py`, `cli.py` and `run.py`; `webrtcvad` in
+  `activity.py`. This is what lets 755 tests import the package with no
   credentials configured at all.
 - **Every state transition happens on the pump thread; the receive thread only
   records.** `Closed` sets a flag, a handle is stored — and the pump acts on
@@ -314,9 +320,127 @@ preference and these are not.
   user's sentence cuts a hole in it. Run against the room with test tones,
   and with each hold 0.1 s shorter than it is now, 339 leaked 10 ms frames
   in the raw microphone became none past the gate.
-  **No call has run with it**, and whether the model minds a microphone
-  that cuts in and out is unknown. `overlap` reads low under the gate: OUT's
+  **One call has run with it, muted throughout** (2026-12-15): it held the
+  microphone for 1232 s of 1339, so on a call where others do the talking
+  there is next to no room to speak. Whether the model minds a microphone
+  that cuts in and out is still unknown. `overlap` reads low under the gate: OUT's
   detector is not shown the blocks in which both sides were talking.
+- **The recording watches the capture, never waits for the disk, and is
+  placed by the transcript's clock.** `--record-in` saves the incoming track to
+  `<session>.in.wav` (`callwav.py`). It is the only audio this program keeps,
+  and nothing uploads it but `--label-speakers` and the `label` command: see
+  the next invariant.
+  Four things about the recorder carry weight:
+  **It watches at the capture** (`PipeWireCapture.observe`), like the
+  microphone gate and for one more reason: a pump that falls behind drops
+  blocks from its queue, and the recording must not have those holes. A
+  track's observers are a list and **each fails alone**. There was one slot
+  per track; a recording that could not write would have taken the gate's.
+  **`note()` never waits.** It runs on the capture thread, the one feeding
+  the live session, so it puts the block on a bounded queue and a writer
+  thread does the rest. A disk that stalls or fills costs the recording
+  audio, counted, and the call nothing; `close()` is bounded too, because
+  shutdown has a terminal to give back. **It stops at `RESERVE_BYTES` (100 MB)
+  free** and does not start below that: the transcript is on the same disk
+  and its Markdown is written at close, so a recording that ran the disk
+  full left a call with no transcript (a review, 2026-12-15). The loss is printed in the exit
+  summary and not only logged: under the TUI the log is a file nobody was
+  watching.
+  **The file never falls more than `GAP_S` behind the transcript, and
+  nothing stops it running ahead.** The transcript's clock starts earlier
+  in `setup()` than the capture's, so blocks are placed at
+  `capture.t0 - session_t0 + chunk.t_start`, and a file more than `GAP_S`
+  (0.5 s) behind that is padded with silence: whatever was lost or never
+  arrived becomes silence and not a jump in every later time. `GAP_S` is not
+  tighter because a block's time is when it was read and `pw-record` hands
+  blocks over about every 128 ms, sometimes two at once: against the real
+  capture the file ran 0.14 to 0.27 s behind its clock for 30 s with no
+  padding (2026-12-14). Padding for every late read would scatter slivers
+  of silence through speech. **It is not looser because the file does
+  fall behind**: over ten minutes of the same capture, timestamps only,
+  the lag went from 0.15-0.28 s to 0.23-0.35 s, 0.075 s in 600. At that
+  rate half a second of silence goes in about once an hour, the first
+  near the half-hour, in the middle of whatever is being said. One run,
+  on a machine that was running the test suite at the time, so whether
+  that is the sound card's clock against the system's or the load is not
+  known; the log's `silence where no audio arrived` after a real call is
+  what will say.
+  **A late block is not a gap until it has stayed late.** A block's time
+  is when it was read, and a reader that fell behind hands its backlog
+  over at once, each block one block less late than the one before, with
+  nothing missing. The first build padded on the first late block: a
+  reader that stalled 0.8 s and then read its eight waiting blocks at once
+  got 0.9 s of silence put in front of them, in the middle of whatever
+  was being said, and every later time in the file moved by as much
+  (found in review on 2026-12-14 and reproduced against the class, not
+  seen on a capture). So blocks more than `GAP_S` behind are
+  held back. One that arrives on time frees them with no silence; if they
+  are all still late after `SETTLE_S` of their own times, the silence is
+  as long as the least late of them says and goes in front of the first.
+  **Ahead is the side with no bound.** A sound card fast against the
+  system clock delivers more than a second of audio a second: at 300 ppm
+  the file ends two hours 2 s ahead, and every time read from it is late
+  by as much. The only cure is cutting audio out, and the recording is for
+  its words first, so it is not done: `ahead_s` keeps the furthest the
+  file got and the closing log line says it. Missing audio does bring it
+  back, because the silence is measured from where the file is. Which way
+  the card under a real call runs is unmeasured; the one run here ran
+  behind. If a call shows it ahead by more than `GAP_S`, cutting is the
+  decision to take then, with that figure.
+  **It is made in `setup()` and the header is kept current.** A file that
+  cannot be created stops the start, on screen, where a meeting recorded to
+  nowhere is found out when it is over. The sizes in the header are
+  rewritten every `HEADER_EVERY_S`, so `kill -9` costs the last second,
+  and the few blocks being held back if a gap was being judged, and not
+  the meeting.
+  **One call has been recorded with it** (2026-12-15, 22.3 min): nothing
+  lost, no silence put in, never ahead, and the transcript's next line about
+  2 s after each of 18 silences, at the end as at the start. Too short to
+  settle the drift above.
+- **Speaker labels are worked out after the call, change one file, and can
+  only be added.** `--label-speakers`, or `sidetap-live label` on a session
+  already recorded, sends the recording to `gemini-3.5-transcribe`
+  (`transcribe.py`) and rewrites `.original.md` (`speakers.py`). The Live API
+  has no diarization (measured 2026-09-24 on the unmerged branch
+  `feat/speaker-diarization`). Decided with the user on 2026-12-13 and 15:
+  only `.original.md` changes, the times are the live transcript's, and where
+  a call goes up in parts the speaker numbers restart and the file says so.
+  **The model is not asked for times.** Asked for both, it labelled worse on
+  the one call compared (`docs/experiments/09-speaker-labels.md`). Without
+  them it gives none at all, so a turn takes the live stamp of its first word
+  that both models wrote down, less `WORD_S` for each word in front of it:
+  about 1.5 s after it was said. Interpolating for an unmatched FIRST word
+  would put it in the silence between two speakers; taking the match as it
+  is puts a turn whose beginning the live session missed at its end.
+  Scripts written without spaces are matched by the character.
+  **Nothing the live model wrote drops out of the file.** A part that came
+  back empty, a recording that ended early or has a hole in it: what the
+  labelled text lacks stays as `Them`, marked. Inside a labelled part that
+  takes `MISSING_WORDS` (25) live words more than it has in the same place,
+  because the two models word things differently: 13 was the most on the one
+  real call. Below that the difference is taken for wording and the live
+  words go.
+  **It starts when there is nothing left to lose**: after `shutdown()`, after
+  "Saved:", and whatever happens to it the exit code and the files are those
+  of a good call. The file is replaced whole or not at all. Ctrl-C is given
+  back first, because during a call the handler only sets a flag.
+  **The upload is an open file and not a path.** Given a path google-genai
+  sends the file's name in a header, and ours is when the meeting was. **Its
+  name is chosen here**, because an upload that breaks off at its last piece
+  leaves a file the server has and the client never heard of. It is deleted in
+  a `finally` by that name, and one that cannot be deleted is said on screen:
+  these are other people's voices. The server answers 403, not 404, for a
+  file it does not have (measured 2026-12-15), so after a broken-off upload
+  that is taken for "never arrived", and after a good one it is not.
+  `raise_on_signals` makes Ctrl-C, `kill` and a closed terminal all reach
+  that `finally`.
+  **Only the server's and the network's errors are printed as they are.** The
+  library quotes what it cannot read, one field in a `ValidationError` and the
+  whole body in an `UnknownApiResponseError`, and here that is the call. Any
+  other error is told by its type alone.
+  **The number of speakers is the model's guess.** Four people spoke on that
+  call and three were told apart, so the file itself says that two people may
+  share a number. `run` has not yet done this step at the end of a call.
 - **Queue depth is latency, so playout must drain near-silence — and must
   not accumulate while suppressed.** Measured on a real call
   (`docs/experiments/06-padding-separability.md`): against the probe's own

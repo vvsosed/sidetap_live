@@ -145,11 +145,13 @@ class PipeWireCapture:
         self.stop = threading.Event()
         self.recorders: dict[str, Recorder] = {}
         self.queues: dict[str, DroppingQueue] = {}
-        # Per track: called on the capture thread with each chunk, before it
-        # is queued. For the microphone gate, which has to hear of the call's
-        # sound even when the incoming pump is not there to read it - a dead
-        # incoming direction is when the original plays raw.
-        self.observers: dict[str, Callable[[AudioChunk], None]] = {}
+        # Per track, in the order added: each is called on the capture
+        # thread with each chunk, before it is queued. For the microphone
+        # gate, which has to hear of the call's sound even when the incoming
+        # pump is not there to read it - a dead incoming direction is when
+        # the original plays raw - and for the recording, which must not have
+        # holes where a pump fell behind. Add with observe(), before start().
+        self.observers: dict[str, list[Callable[[AudioChunk], None]]] = {}
         self.dead_tracks: set[str] = set()
         self._threads: list[threading.Thread] = []
         # What every chunk's t_start counts from, on the injected clock.
@@ -160,6 +162,14 @@ class PipeWireCapture:
         for spec in plan_recorders(graph.snapshot(), config):
             self.recorders[spec.track] = Recorder(spec, launcher)
             self.queues[spec.track] = DroppingQueue()
+
+    def observe(self, track: str, observer: Callable[[AudioChunk], None]) -> None:
+        """Show `observer` every chunk of `track`, on the capture thread.
+
+        It must not wait for anything: the thread it runs on feeds the live
+        call. Before start(), so the pump never sees the list change.
+        """
+        self.observers.setdefault(track, []).append(observer)
 
     def start(self) -> None:
         for recorder in self.recorders.values():
@@ -213,18 +223,19 @@ class PipeWireCapture:
                 pcm=block,
                 t_start=self._clock.monotonic() - self.t0,
             )
-            observe = self.observers.get(track)
-            if observe is not None:
+            # A copy: one that fails is taken out of the list being walked.
+            for observe in tuple(self.observers.get(track, ())):
                 try:
                     observe(chunk)
                 except Exception:
                     # A watcher's bug must not become a track delivering
-                    # nothing. Dropped, so it is said once and not per block.
+                    # nothing. Dropped, so it is said once and not per block,
+                    # and dropped alone: the others go on watching.
                     log.exception(
-                        "the observer of track %r failed and has been dropped",
+                        "an observer of track %r failed and has been dropped",
                         track,
                     )
-                    self.observers.pop(track, None)
+                    self.observers[track].remove(observe)
             self.queues[track].put(chunk)
 
         failure = recorder.failure()

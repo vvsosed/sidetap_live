@@ -98,7 +98,7 @@ def _cut_target(fragments: list[TranscriptEvent], after: float) -> int:
     return fallback if fallback is not None else len(fragments)
 
 
-def _paragraphs(events: list[TranscriptEvent]) -> list[tuple[float, Direction, str, str]]:
+def paragraphs(events: list[TranscriptEvent]) -> list[tuple[float, Direction, str, str]]:
     """Group fragments into paragraphs, cutting BOTH streams at the same point.
 
     The source decides where a paragraph ends, since it records what was said,
@@ -155,12 +155,12 @@ def _render(
 ) -> str:
     """One rendering, filtered to the streams asked for.
 
-    **The filter runs AFTER _paragraphs, never before.** The source decides
+    **The filter runs AFTER paragraphs(), never before.** The source decides
     the boundaries, so a target-only list would render as one paragraph.
     Grouping once also keeps the split files' blocks aligned.
     """
     lines = [f"# {title} {session}", "", f"_engine: {ENGINE} ({model})_", ""]
-    for t, direction, kind, text in _paragraphs(events):
+    for t, direction, kind, text in paragraphs(events):
         if kind not in kinds or not text:
             continue
         marker = " →" if mark_target and kind == "target" else ""
@@ -203,6 +203,19 @@ def render_translated(
         session, events, title="Translated transcript",
         kinds=("target",), mark_target=False, model=model,
     )
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Atomic, because this runs while the program is closing, where an
+    interruption is likely, and a half-written transcript is worse than the
+    one it was replacing."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 class EventTranscript:
@@ -269,17 +282,6 @@ class EventTranscript:
             self._events.append(event)
             self._write_line(event_to_dict(event))
 
-    def _write_atomic(self, path: Path, text: str) -> None:
-        """Atomic, because this runs during shutdown, where an interruption
-        is likely, and nothing regenerates a .md from the .jsonl."""
-        tmp = path.with_name(path.name + ".tmp")
-        try:
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-
     def close(self) -> Path:
         with self._lock:
             if self._closed:
@@ -287,15 +289,15 @@ class EventTranscript:
             self._closed = True
             self._jsonl.close()
             # Interleaved first: it is the primary record.
-            self._write_atomic(
+            write_atomic(
                 self.md_path,
                 render_markdown(self.session, self._events, model=self._model),
             )
-            self._write_atomic(
+            write_atomic(
                 self.original_path,
                 render_original(self.session, self._events, model=self._model),
             )
-            self._write_atomic(
+            write_atomic(
                 self.translated_path,
                 render_translated(self.session, self._events, model=self._model),
             )

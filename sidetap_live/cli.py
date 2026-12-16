@@ -45,6 +45,19 @@ def build_parser() -> argparse.ArgumentParser:
     # one clean line and a real traceback.
     devices.add_argument("-v", "--verbose", action="store_true")
 
+    label = sub.add_parser(
+        "label",
+        help="say who spoke in a call already recorded with --record-in",
+        description="Rewrite <session>.original.md with speaker labels. Sends "
+        "the recording, other people's voices, to Google, and deletes it from "
+        "there as soon as the answer is back. About 30 cents an hour of call, "
+        "each time it is run.",
+    )
+    label.add_argument(
+        "session", type=Path, help="any file of the session, or its name without a suffix"
+    )
+    label.add_argument("-v", "--verbose", action="store_true")
+
     doctor = sub.add_parser("doctor", help="check the environment before a call")
     doctor.add_argument(
         "--install", action="store_true", help="write the virtual-mic config if absent"
@@ -158,6 +171,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     out = run.add_argument_group("output")
     out.add_argument("--out", type=Path, default=Path("transcripts"))
+    out.add_argument(
+        "--record-in",
+        dest="record_in",
+        action="store_true",
+        help="save what the other side says to <session>.in.wav, beside the "
+        "transcript: the audio the incoming direction is given, every remote "
+        "voice in one stream, for the whole call. Not your microphone and "
+        "not the translation. About 115 MB an hour, kept until you delete "
+        "it, and nothing uploads it. It holds other people's voices: "
+        "whether they have to be told is yours to know.",
+    )
+    out.add_argument(
+        "--label-speakers",
+        dest="label_speakers",
+        action="store_true",
+        help="once the call is over, say who spoke in <session>.original.md: "
+        "Speaker 1, Speaker 2, told apart by voice. Records the call as "
+        "--record-in does, and sends that recording, their voices, to "
+        "Google; it is deleted from there as soon as the answer is back. "
+        "About 30 cents an hour of call. The labels can be wrong: two people "
+        "may share a number. `sidetap-live label` does the same for a call "
+        "already recorded.",
+    )
     # default=None, not LAG_CAP_S, so run.py can tell "unset" from a value
     # and the constant stays the single source of the default. The help text
     # derives from it for the same reason.
@@ -521,6 +557,19 @@ def _doctor(args, graph: GraphSource, launcher, linker, clock) -> int:
     return 0 if all(c.ok for c in checks) else 1
 
 
+def _label(args, transcriber, clock) -> int:
+    from .run import describe_labels, raise_on_signals
+    from .speakers import label_session, session_stem
+
+    raise_on_signals()
+    if transcriber is None:
+        from .transcribe import build
+
+        transcriber = build(clock)
+    print(describe_labels(label_session(session_stem(args.session), transcriber, say=print)))
+    return 0
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -529,6 +578,7 @@ def main(
     linker: Linker | None = None,
     clock: Clock | None = None,
     sessions=None,
+    transcriber=None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -591,6 +641,8 @@ def main(
             return 0
         if args.cmd == "doctor":
             return _doctor(args, graph, launcher, linker, clock)
+        if args.cmd == "label":
+            return _label(args, transcriber, clock)
         from .run import run_session
 
         if log_path is not None:
@@ -603,10 +655,11 @@ def main(
             clock=clock,
             session=session,
             sessions=sessions,
+            transcriber=transcriber,
         )
     except KeyboardInterrupt:
         # Ctrl-C before run_session installs the handler, e.g. during a
-        # doctor check.
+        # doctor check, or while labelling: the file is as it was.
         return 130
     except json.JSONDecodeError as exc:
         # Not a RuntimeError, so the clause below would miss it.

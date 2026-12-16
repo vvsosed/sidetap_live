@@ -32,7 +32,7 @@ def test_events_are_appended_and_flushed_per_event(tmp_path):
     }
 
 
-def test_markdown_joins_fragments_into_readable_paragraphs(tmp_path):
+def test_markdown_joins_fragments_into_readableparagraphs(tmp_path):
     """The model emits no turn boundary, so text arrives a few words at a
     time. One line per fragment makes an hour-long call unreadable."""
     transcript = EventTranscript(tmp_path, session="s1")
@@ -65,7 +65,7 @@ def test_writing_after_close_is_ignored_not_raised(tmp_path):
     transcript.write(event(1.0, Direction.IN, "source", "late"))
 
 
-def test_interleaved_streams_still_form_paragraphs(tmp_path):
+def test_interleaved_streams_still_formparagraphs(tmp_path):
     """The case a real call actually produces, and the one that was missed.
 
     Source and target alternate almost exactly 1:1 - measured at 101 fragments
@@ -95,7 +95,7 @@ def test_interleaved_streams_still_form_paragraphs(tmp_path):
     assert text.count("**Them →**") == 1
 
 
-def test_a_long_monologue_is_broken_into_paragraphs(tmp_path):
+def test_a_long_monologue_is_broken_intoparagraphs(tmp_path):
     """Without a span rule an hour of speech is one unreadable block.
 
     A pause-based rule cannot do this: the longest gap measured inside a
@@ -128,7 +128,7 @@ def test_source_and_target_blocks_cover_the_same_window(tmp_path):
         transcript.write(event(i + 0.3, Direction.IN, "target", f" fragment {i}"))
     transcript.close()
 
-    from sidetap_live.transcript import _paragraphs
+    from sidetap_live.transcript import paragraphs
     from sidetap_live.types import TranscriptEvent
 
     events = [
@@ -136,7 +136,7 @@ def test_source_and_target_blocks_cover_the_same_window(tmp_path):
         for i in range(40)
         for k in ("source", "target")
     ]
-    blocks = _paragraphs(events)
+    blocks = paragraphs(events)
     starts = {"source": [], "target": []}
     for t, _direction, kind, _text in blocks:
         starts[kind].append(t)
@@ -249,7 +249,7 @@ def test_the_translated_file_holds_only_what_each_party_heard(tmp_path):
 def test_the_split_files_share_the_interleaved_file_s_block_boundaries(tmp_path):
     """Group once on ALL events, then filter - never filter first.
 
-    _paragraphs cuts both streams at the same boundary, and the SOURCE decides
+    paragraphs cuts both streams at the same boundary, and the SOURCE decides
     where that is. Handed a target-only list it takes its `else` branch, makes
     the boundary the last fragment of the call, and renders the whole hour as
     one paragraph.
